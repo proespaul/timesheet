@@ -3073,7 +3073,7 @@ function todayRows(){
   // v179 - a clock-out set ahead of the tap (office script v145): the admins are told; OK clears it for everyone
   items.filter(i=>i.kind==='ahead').forEach(i=>{ const k=reg(i);
     rows.push({c:'b', k:'Clocked out ahead', t:`${tdFirst(i.name)} · to ${fmtTime(i.cutAt||i.outAt)}${i.cutAt?' (cut short)':i.changedAt?' (changed)':''}`,
-      s:i.changedAt&&!i.cutAt ? `changed at ${fmtTime(i.changedAt)}${i.reason?' · '+i.reason:''}${i.job?' · '+i.job:''}`   // v180
+      s:i.changedAt&&!i.cutAt ? `${i.overAt?'⚠ runs into the '+fmtTime(i.overAt)+' shift · ':''}changed at ${fmtTime(i.changedAt)}${i.reason?' · '+i.reason:''}${i.job?' · '+i.job:''}`   // v180 (v181: the overlap)
         : `${dayShort_(i.tapAt)} at ${fmtTime(i.tapAt)} · ${aheadMinTxt_(i.min)} ahead${i.job?' · '+i.job:''}`, on:`openTodayAhead('${k}')`}); });
   const leads=S.pendingRequests||0, apv=apvCount(), ests=S.pendingEstimates||0;
   if(leads||apv) rows.push({c:'b', k:'Requests', t:[leads?`${leads} job${leads===1?'':'s'} to book`:'', apv?`${apv} waiting for your OK`:''].filter(Boolean).join(' · '),
@@ -3796,7 +3796,8 @@ function openTodayAhead(k){
   sheet(`<h2>${esc(it.name)} clocked out ahead</h2>
     <p class="small muted" style="margin-top:-4px">${esc(it.job||'')}${it.po?' · '+esc(it.po):''}</p>
     ${it.changedAt&&!it.cutAt ? `<p>At <b>${esc(fmtTime(it.tapAt))}</b> on ${esc(fmtDay(it.tapAt))}, ${esc(tdFirst(it.name))} clocked out ahead — ${esc(aheadMinTxt_(it.min))} ahead — so those hours count now.</p>
-    <p style="color:var(--navy)">Then at <b>${esc(fmtTime(it.changedAt))}</b>, ${esc(lc(it.changedBy||it.email)===lc(it.email)?tdFirst(it.name):tdFirst(empName(it.changedBy)))} changed the finish${it.was?' from '+esc(fmtTime(it.was)):''} to <b>${esc(fmtTime(it.outAt))}</b>${it.reason?` — “${esc(it.reason)}”`:''}. The shift is now ${Number(it.hours||0).toFixed(2)} h, still counted. If the invoice was built before then, check its hours.</p>`
+    <p style="color:var(--navy)">Then at <b>${esc(fmtTime(it.changedAt))}</b>, ${esc(lc(it.changedBy||it.email)===lc(it.email)?tdFirst(it.name):tdFirst(empName(it.changedBy)))} changed the finish${it.was?' from '+esc(fmtTime(it.was)):''} to <b>${esc(fmtTime(it.outAt))}</b>${it.reason?` — “${esc(it.reason)}”`:''}. The shift is now ${Number(it.hours||0).toFixed(2)} h, still counted. If the invoice was built before then, check its hours.</p>
+    ${it.overAt?`<p class="small" style="color:var(--needs-ink)">⚠ That runs into ${esc(tdFirst(it.name))}'s next shift, which started at <b>${esc(fmtTime(it.overAt))}</b> — the overlap is paid twice unless one of the two is fixed.</p>`:''}`
     : `<p>At <b>${esc(fmtTime(it.tapAt))}</b> on ${esc(fmtDay(it.tapAt))}, ${esc(tdFirst(it.name))} clocked out with the finish set to <b>${esc(fmtTime(it.outAt))}</b> — ${esc(aheadMinTxt_(it.min))} ahead — so those hours count now${it.cutAt?'':` (${Number(it.hours||0).toFixed(2)} h for the shift)`}.</p>`}
     ${it.cutAt?`<p class="small" style="color:var(--needs-ink)">Then ${esc(tdFirst(it.name))} clocked in again at <b>${esc(fmtTime(it.cutAt))}</b>, so that shift now ends at ${esc(fmtTime(it.cutAt))} (${Number(it.hours||0).toFixed(2)} h). If the invoice was built before then, check its hours.</p>`:''}
     ${ek?`<button style="width:100%;margin-top:8px" onclick="closeSheetDom();openEditEntry('${ek}')">✏️ Open the entry</button>`:''}
@@ -4497,6 +4498,9 @@ function fdWords(st){
   if(st.state==='already') return {ok:true, issue, btn:'✅ Already a final draft'+(tot?' — '+tot:''),
     msg:`${Inv} was already a final draft${tot?' ('+tot+' with GST)':''}. Nothing was changed on it.`
       +(r.note?' '+String(r.note).replace(/[.\s]+$/,'')+'.':' Not sent.')+close};   // the build says when it HAS been sent or paid
+  if(st.state==='initialBuilt') return {ok:true, issue:false, btn:'✅ Build Final Draft',   // v181 - the initial draft is in QuickBooks
+    msg:`Initial draft ${r.invoiceNo?'#'+r.invoiceNo+' ':''}is in QuickBooks${tot?': '+tot+' with GST, parts at cost':''}.`+(r.note?' '+String(r.note).replace(/[.\s]+$/,'')+'.':'')
+      +' Check it there, then tap Build Final Draft. Not sent.'};
   if(st.state==='stopped') return {ok:false, btn:'⚠ Not built — tap to try again',
     msg:(r.from==='initial'?'Initial':'Final')+' draft NOT built: '+String(r.note||'the build stopped on one of its checks').replace(/[.\s]+$/,'')+'.'};   // v180 - from: Build Initial Draft
   if(st.state==='noanswer') return {ok:false, btn:'⚠ No answer — tap to try again',
@@ -4628,6 +4632,9 @@ function fdPeek(po, jobSite){
       // Nor "not sent": it may have gone out since.
       n.textContent=(st.state==='built' ? 'Final draft built'+(when?' '+when:'') : 'Already a final draft'+(when?' when checked '+when:''))+'.'
         +(r.closeIssue&&r.closeNote?' ⚠ '+r.closeNote:'');
+    } else if(words && n && st.state==='initialBuilt'){   // v181 - Build Final Draft now finds the invoice it made
+      if(st.result && st.result.invoiceNo) fdQbSet_(key, st.result.invoiceNo);
+      fdNoteSet_(key, words.msg, st);
     } else if(words && n && (st.requestedAt || (st.state==='stopped' && st.result && st.result.from==='initial' && st.qb===''))){ fdNoteSet_(key, words.msg, st); }   // v180
   }).catch(()=>{});
 }
@@ -9441,7 +9448,7 @@ async function submitEdit(){
         ()=>{ toast('Saved, but the approval did not go through - it is on the Requests tab.', 6000); if(canApprove()) loadApprovals(); },
         ()=>{ if (isOffice()) loadToday(true); if (canApprove()) loadApprovals(); if (st.ilBack && invList) invHoursAsk_(); });
     } else {
-      toast(r&&r.ahead ? 'Saved — your hours count to '+fmtTime(r.ahead.to)+'. The office is told.'   // v180
+      toast(r&&r.ahead ? 'Saved — your hours count to '+fmtTime(r.ahead.to)+'.'+(r.ahead.over?' It runs into your next shift (from '+fmtTime(r.ahead.over)+').':'')+' The office is told.'   // v180 (v181: the overlap)
         : r&&r.reflagged ? 'Saved — sent back for approval' : (r&&r.queued ? 'Saved (will sync)' : 'Saved'), r&&r.ahead?6000:undefined);
       if (ft && isOffice()) loadToday(true);
     }
