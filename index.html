@@ -2792,6 +2792,7 @@ function adminView(){
       <p class="small muted">The routines the invoice buttons start, and Claude's read-only copy of the job screens.</p>
       <div class="btnrow">
         <button class="secondary" onclick="openInvRoutines()">🔌 Invoice buttons</button>
+        <button class="secondary" onclick="openQbo()">🔗 QuickBooks</button>
         <button class="secondary" onclick="jobViewNow(this)">🔄 Refresh Claude's job view</button>
       </div>
     </div>
@@ -11447,6 +11448,70 @@ async function invRoutineSave(k, btn, test, onlyTest){
     const t=r.test;
     invRoutinesPaint(r, t ? (t.ok?'✅ '+esc(t.note):'⚠️ '+esc(t.note)) : '✅ Saved.');
   }catch(e){ toast(e.message); btn.disabled=false; btn.textContent=label; }
+}
+/* v183 - QUICKBOOKS STRAIGHT FROM THE OFFICE (Paul, 28 Nov: invoices as instant as possible when the crew finishes;
+   office script v149). Paul pastes the two keys of his own Intuit developer app here (the secret is kept by the office
+   and never shown again), then Connect QuickBooks opens Intuit's sign-in in a new tab; Intuit sends him back to the
+   office, which keeps the connection. Test reads the company name back through it. */
+async function openQbo(){
+  if(!S.online) return toast('Needs a connection.');
+  navPush(); navSelf(()=>openQbo());
+  sheet(`<h2>🔗 QuickBooks</h2><p class="center" style="margin:22px 0"><span class="spin"></span></p>`);
+  const mine=S._sheet;
+  try{ const r=await api('qboStatus',{}); if(S._sheet===mine) qboPaint(r); }
+  catch(e){ if(S._sheet===mine) sheet(`<h2>🔗 QuickBooks</h2><p class="bad">${esc(e.message)}</p><button class="secondary" style="width:100%" onclick="closeSheet()">Close</button>`); }
+}
+function qboPaint(r, msg){
+  S._qbo=r;
+  sheet(`<h2>🔗 QuickBooks</h2>
+    <p class="small muted">The timesheet office talks to QuickBooks itself, so invoices can be built in seconds. Nothing here sends an invoice.</p>
+    ${msg?`<div class="banner" style="margin:6px 0">${msg}</div>`:''}
+    <div class="card" style="margin:8px 0">
+      <p class="small" style="margin:0">${r.connected?`✅ Connected to <b>${esc(r.company||'QuickBooks')}</b>${r.connectedAt?' since '+esc(fmtDay(r.connectedAt)):''}${r.env==='sandbox'?' (sandbox)':''}`
+        : r.keys?'⚠️ Keys saved (Client ID ending …'+esc(r.clientIdEnds)+') — not connected yet. Tap Connect QuickBooks.':'⚠️ Not set up yet. Paste the two keys from your Intuit app below.'}</p>
+      ${r.connected?`<div class="row" style="gap:8px;margin-top:8px"><button class="secondary grow" onclick="qboTest(this)">Test it</button><button class="ghost grow" style="color:var(--bad)" onclick="qboDisconnect(this)">Disconnect</button></div>`
+        : r.keys?`<button style="width:100%;margin-top:8px" onclick="qboConnect(this)">Connect QuickBooks</button>`:''}
+    </div>
+    <div class="card" style="margin:8px 0">
+      <h3 style="margin-top:0">Intuit app keys</h3>
+      <p class="small muted">From your app on developer.intuit.com, Keys &amp; credentials. The secret stays in the office and is never shown again.</p>
+      <label>Client ID</label><input id="qboId" autocomplete="off" spellcheck="false" placeholder="AB…">
+      <label>Client Secret</label><input id="qboSecret" type="password" autocomplete="new-password" spellcheck="false" placeholder="Paste the secret">
+      <label class="row" style="gap:8px;align-items:center;margin-top:8px"><input id="qboSandbox" type="checkbox" style="width:auto" ${r.env==='sandbox'?'checked':''}> These are Development (sandbox) keys</label>
+      <button style="width:100%;margin-top:8px" onclick="qboKeysSave(this)">Save the keys</button>
+      <p class="small muted" style="margin-top:10px">On the Intuit app, add this as a <b>Redirect URI</b>, exactly:</p>
+      <div class="row" style="gap:8px;align-items:center"><code class="small" style="flex:1;min-width:0;overflow-wrap:anywhere">${esc(r.redirect||'')}</code>
+        <button class="secondary" style="flex:none;padding:6px 10px" onclick="qboCopyRedirect()">Copy</button></div>
+    </div>
+    <div class="row" style="gap:8px">${(S._navStack||[]).length?'<button class="secondary grow" onclick="navBack()">← Back</button>':''}<button class="secondary grow" onclick="closeSheet()">Close</button></div>`);
+}
+function qboCopyRedirect(){ const u=(S._qbo&&S._qbo.redirect)||''; try{ navigator.clipboard.writeText(u).then(()=>toast('Copied.'),()=>toast(u,8000)); }catch(e){ toast(u,8000); } }
+async function qboKeysSave(btn){
+  const clientId=val('qboId').trim(), clientSecret=val('qboSecret').trim(), env=(document.getElementById('qboSandbox')||{}).checked?'sandbox':'production';
+  if(!clientId||!clientSecret) return toast('Paste both the Client ID and the Client Secret.');
+  const label=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>';
+  try{ const r=await api('qboKeysSet',{clientId, clientSecret, env},{timeout:60000}); qboPaint(r,'✅ Keys saved. Now tap Connect QuickBooks.'); }
+  catch(e){ toast(e.message, 6000); btn.disabled=false; btn.textContent=label; }
+}
+async function qboConnect(btn){
+  const w=window.open('about:blank','_blank');   // opened at the tap, so the browser does not block it
+  const label=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>';
+  try{ const r=await api('qboConnectStart',{},{timeout:60000});
+    if(w) w.location.href=r.url; else location.href=r.url;
+    btn.disabled=false; btn.textContent=label;
+    toast('Sign in to QuickBooks in the new tab and pick PRO Electrical Services. Then come back here and tap Test it.', 9000);
+    setTimeout(()=>{ if(S._sheet && document.getElementById('qboId')) api('qboStatus',{}).then(x=>{ if(document.getElementById('qboId')) qboPaint(x, x.connected?'✅ Connected.':''); }).catch(()=>{}); }, 30000);
+  }catch(e){ if(w) w.close(); toast(e.message, 6000); btn.disabled=false; btn.textContent=label; }
+}
+async function qboTest(btn){
+  const label=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>';
+  try{ const r=await api('qboTest',{},{timeout:60000}); qboPaint(r,'✅ QuickBooks answered: '+esc(r.testCompany||'(no name)')+'.'); }
+  catch(e){ toast(e.message, 8000); btn.disabled=false; btn.textContent=label; }
+}
+async function qboDisconnect(btn){
+  if(!confirm('Disconnect QuickBooks from the timesheet? Invoices will go back to being built by Claude until you connect again.')) return;
+  btn.disabled=true;
+  try{ const r=await api('qboDisconnect',{},{timeout:60000}); qboPaint(r,'Disconnected.'); }catch(e){ toast(e.message); btn.disabled=false; }
 }
 /* v154 - rebuild Claude's read-only job view now (it rebuilds itself within 5 minutes of any change). */
 async function jobViewNow(btn){
