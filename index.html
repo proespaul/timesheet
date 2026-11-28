@@ -2628,7 +2628,8 @@ function clockView(){
   return `${ot}
     <div class="card center">
       ${ahd?`<p class="muted" style="margin-bottom:4px">⏩ Clocked out ahead — your time runs to <b>${esc(fmtTime(ahd.ClockOut))}</b>${ahd['Customer/Job Site']?' ('+esc(ahd['Customer/Job Site'])+')':''}</p>
-      <p class="small muted" style="margin-top:0">Clocking in before then ends that shift when you clock in.</p>`:'<p class="muted">Not clocked in</p>'}
+      <p class="small muted" style="margin-top:0">Clocking in before then ends that shift when you clock in.</p>
+      <button class="secondary" style="margin:0 auto 10px;padding:8px 14px" onclick="aheadChange_()">✎ Change the finish time</button>`:'<p class="muted">Not clocked in</p>'}
       ${clockLogo()}
       <button class="bigbtn in" onclick="openJobPicker(false)"
         ${punchBusy()?'disabled':''}>${punchBusy()?'Working…':'Clock In'}</button>
@@ -2690,16 +2691,23 @@ function entriesView(){
     <div class="card">${rows}</div>`;
 }
 /* GPS visibility: absence is explicit ("no GPS"), presence is a tappable map link for
-   admins/bookkeepers so locations actually get looked at, not just stored. */
+   admins/bookkeepers so locations actually get looked at, not just stored.
+   v180 - MANAGEMENT ONLY (Paul, 28 Nov: "dont show the crew their pin on clock out and in, thats internal management
+   data they dont need to be reminded that we're tracking them"). The crew never see it - not a pin, not a "no GPS" -
+   and nobody sees it on their own entries. It is still taken quietly at every clock in and out; the admins and the
+   bookkeeper see it where they look over someone else's time (Requests, the approval card, a person's entries).
+   `owner` is whose entry it is. */
 function mapsLink(gpsStr){ const m=String(gpsStr||'').match(/^(-?[\d.]+),(-?[\d.]+)/); return m?`https://maps.google.com/?q=${m[1]},${m[2]}`:''; }
-function gpsBadge(e){
+function gpsBadge(e, owner){
   if (e.Source==='manual') return '';
-  const canSeeMaps = S.me && (S.me.role==='admin' || (S.me.permissions&&S.me.permissions.viewAllEmployees));
+  const canSeeMaps = S.me && (S.me.role==='admin' || S.me.role==='bookkeeper' || (S.me.permissions&&S.me.permissions.viewAllEmployees));
+  if (!canSeeMaps) return '';
+  if (owner && lc(owner)===lc(S.me.email)) return '';
   const bits=[];
   if (!e['GPS In'] && e.ClockIn) bits.push('<span style="color:var(--warn)">⚠ no GPS in</span>');
-  else if (canSeeMaps && e['GPS In']) bits.push(`<a href="${esc(mapsLink(e['GPS In']))}" target="_blank" style="color:var(--accent2)">📍 in</a>`);
+  else if (e['GPS In']) bits.push(`<a href="${esc(mapsLink(e['GPS In']))}" target="_blank" style="color:var(--accent2)">📍 in</a>`);
   if (e.ClockOut && !e['GPS Out']) bits.push('<span style="color:var(--warn)">⚠ no GPS out</span>');
-  else if (canSeeMaps && e['GPS Out']) bits.push(`<a href="${esc(mapsLink(e['GPS Out']))}" target="_blank" style="color:var(--accent2)">📍 out</a>`);
+  else if (e['GPS Out']) bits.push(`<a href="${esc(mapsLink(e['GPS Out']))}" target="_blank" style="color:var(--accent2)">📍 out</a>`);
   return bits.length?`<div class="small">${bits.join(' · ')}</div>`:'';
 }
 function entryRow(e, employeeEmail){
@@ -2721,7 +2729,7 @@ function entryRow(e, employeeEmail){
       <span>${fmtDay(e.ClockIn||e.Date)} · ${fmtTime(e.ClockIn)}–${fmtTime(e.ClockOut)}</span>
       <span>${e.Hours!==''&&e.Hours!=null?('<b style=\"color:var(--text)\">'+e.Hours+' hrs</b>'+(Number(e['Break Hrs'])?` <span class=\"muted\">(${e['Gross Hours']}h − ${(Number(e['Break Hrs'])*60).toFixed(0)}m brk)</span>`:'')):''}</span>
     </div>
-    ${gpsBadge(e)}
+    ${gpsBadge(e, employeeEmail||S.me.email)}
     ${e.Notes?`<div class="small" style="margin-top:4px">${esc(e.Notes)}</div>`:''}
     ${e.Status==='rejected'&&e['Reject Note']?`<div class="small" style="color:#f87171">Rejected: ${esc(e['Reject Note'])}</div>`:''}
     ${edited?`<div class="small muted">✎ edited ${fmtDay(e['Last Edited At'])} ${fmtTime(e['Last Edited At'])} by ${esc(String(e['Last Edited By']||'').split('@')[0])}</div>`:''}
@@ -2809,7 +2817,7 @@ function pendRow(e){
   return `<div class="list-item">
     <div class="row between"><b>${esc(e._name||e._employee)}</b><span class="small muted">${fmtDay(e.ClockIn||e.Date)}</span></div>
     <div class="small muted">${esc(e['Customer/Job Site']||e.Company)} · ${fmtTime(e.ClockIn)}–${fmtTime(e.ClockOut)} · ${e.Hours||'?'} hrs</div>
-    ${gpsBadge(e)}
+    ${gpsBadge(e, e._employee)}
     ${e.Notes?`<div class="small">${esc(e.Notes)}</div>`:''}
     <div class="row" style="margin-top:8px">
       <button class="grow" onclick="approve('${esc(e._employee)}','${esc(e.EntryID)}')">Approve</button>
@@ -3009,7 +3017,7 @@ function todayClockCard(){
   }
   const last=(S.entries||[]).find(e=>e.ClockOut && Number(e.Hours)>0 && e.Status!=='rejected');
   return `<div class="card tdclock">
-      <div class="grow" style="min-width:0"><div class="small muted" style="font-weight:700">${aheadEntry_()?'⏩ Clocked out ahead to '+esc(fmtTime(aheadEntry_().ClockOut)):'Not clocked in'}</div>
+      <div class="grow" style="min-width:0"><div class="small muted" style="font-weight:700">${aheadEntry_()?'⏩ Clocked out ahead to '+esc(fmtTime(aheadEntry_().ClockOut))+' · <a href="#" onclick="aheadChange_();return false" style="color:var(--accent2)">change</a>':'Not clocked in'}</div>
         <div class="tdc-t">${last?`Last: ${esc(tdShort(last.Date||last.ClockIn))} · ${(Number(last.Hours)||0).toFixed(1)} h${last['Customer/Job Site']?' · '+esc(last['Customer/Job Site']):''}`:'Ready when you are'}</div></div>
       <button class="tdc-in" onclick="openJobPicker(false)" ${punchBusy()?'disabled':''}>${punchBusy()?'Working…':'Clock in'}</button>
     </div>${scan}`;
@@ -3064,8 +3072,9 @@ function todayRows(){
       s:`Looks like ${heldSame_(i)} · nothing counted yet`, on:`openTodayHeld('${k}')`}); });
   // v179 - a clock-out set ahead of the tap (office script v145): the admins are told; OK clears it for everyone
   items.filter(i=>i.kind==='ahead').forEach(i=>{ const k=reg(i);
-    rows.push({c:'b', k:'Clocked out ahead', t:`${tdFirst(i.name)} · to ${fmtTime(i.cutAt||i.outAt)}${i.cutAt?' (cut short)':''}`,
-      s:`${dayShort_(i.tapAt)} at ${fmtTime(i.tapAt)} · ${aheadMinTxt_(i.min)} ahead${i.job?' · '+i.job:''}`, on:`openTodayAhead('${k}')`}); });
+    rows.push({c:'b', k:'Clocked out ahead', t:`${tdFirst(i.name)} · to ${fmtTime(i.cutAt||i.outAt)}${i.cutAt?' (cut short)':i.changedAt?' (changed)':''}`,
+      s:i.changedAt&&!i.cutAt ? `changed at ${fmtTime(i.changedAt)}${i.reason?' · '+i.reason:''}${i.job?' · '+i.job:''}`   // v180
+        : `${dayShort_(i.tapAt)} at ${fmtTime(i.tapAt)} · ${aheadMinTxt_(i.min)} ahead${i.job?' · '+i.job:''}`, on:`openTodayAhead('${k}')`}); });
   const leads=S.pendingRequests||0, apv=apvCount(), ests=S.pendingEstimates||0;
   if(leads||apv) rows.push({c:'b', k:'Requests', t:[leads?`${leads} job${leads===1?'':'s'} to book`:'', apv?`${apv} waiting for your OK`:''].filter(Boolean).join(' · '),
     s:'On the Requests tab', on:`go('requests')`});
@@ -3786,7 +3795,9 @@ function openTodayAhead(k){
   const ek=it.entry?reg({e:it.entry, employeeEmail:it.email}):'';
   sheet(`<h2>${esc(it.name)} clocked out ahead</h2>
     <p class="small muted" style="margin-top:-4px">${esc(it.job||'')}${it.po?' · '+esc(it.po):''}</p>
-    <p>At <b>${esc(fmtTime(it.tapAt))}</b> on ${esc(fmtDay(it.tapAt))}, ${esc(tdFirst(it.name))} clocked out with the finish set to <b>${esc(fmtTime(it.outAt))}</b> — ${esc(aheadMinTxt_(it.min))} ahead — so those hours count now${it.cutAt?'':` (${Number(it.hours||0).toFixed(2)} h for the shift)`}.</p>
+    ${it.changedAt&&!it.cutAt ? `<p>At <b>${esc(fmtTime(it.tapAt))}</b> on ${esc(fmtDay(it.tapAt))}, ${esc(tdFirst(it.name))} clocked out ahead — ${esc(aheadMinTxt_(it.min))} ahead — so those hours count now.</p>
+    <p style="color:var(--navy)">Then at <b>${esc(fmtTime(it.changedAt))}</b>, ${esc(lc(it.changedBy||it.email)===lc(it.email)?tdFirst(it.name):tdFirst(empName(it.changedBy)))} changed the finish${it.was?' from '+esc(fmtTime(it.was)):''} to <b>${esc(fmtTime(it.outAt))}</b>${it.reason?` — “${esc(it.reason)}”`:''}. The shift is now ${Number(it.hours||0).toFixed(2)} h, still counted. If the invoice was built before then, check its hours.</p>`
+    : `<p>At <b>${esc(fmtTime(it.tapAt))}</b> on ${esc(fmtDay(it.tapAt))}, ${esc(tdFirst(it.name))} clocked out with the finish set to <b>${esc(fmtTime(it.outAt))}</b> — ${esc(aheadMinTxt_(it.min))} ahead — so those hours count now${it.cutAt?'':` (${Number(it.hours||0).toFixed(2)} h for the shift)`}.</p>`}
     ${it.cutAt?`<p class="small" style="color:var(--needs-ink)">Then ${esc(tdFirst(it.name))} clocked in again at <b>${esc(fmtTime(it.cutAt))}</b>, so that shift now ends at ${esc(fmtTime(it.cutAt))} (${Number(it.hours||0).toFixed(2)} h). If the invoice was built before then, check its hours.</p>`:''}
     ${ek?`<button style="width:100%;margin-top:8px" onclick="closeSheetDom();openEditEntry('${ek}')">✏️ Open the entry</button>`:''}
     <button class="secondary" style="width:100%;margin-top:6px" onclick="todayAheadSeen('${k}')">✓ OK — seen it</button>
@@ -4487,12 +4498,64 @@ function fdWords(st){
     msg:`${Inv} was already a final draft${tot?' ('+tot+' with GST)':''}. Nothing was changed on it.`
       +(r.note?' '+String(r.note).replace(/[.\s]+$/,'')+'.':' Not sent.')+close};   // the build says when it HAS been sent or paid
   if(st.state==='stopped') return {ok:false, btn:'⚠ Not built — tap to try again',
-    msg:'Final draft NOT built: '+String(r.note||'the build stopped on one of its checks').replace(/[.\s]+$/,'')+'.'};
+    msg:(r.from==='initial'?'Initial':'Final')+' draft NOT built: '+String(r.note||'the build stopped on one of its checks').replace(/[.\s]+$/,'')+'.'};   // v180 - from: Build Initial Draft
   if(st.state==='noanswer') return {ok:false, btn:'⚠ No answer — tap to try again',
     msg:'Claude has not answered after '+(st.skip?'30':'10')+' minutes. Look at the invoice in QuickBooks before tapping again.'};
   return null;
 }
 function fdBtn(key){ return document.querySelector('button[data-fd="'+key+'"]'); }
+/* v180 - ANSWER IT HERE (Paul, 28 Nov: "If I come across these kinds of problems, I should be able to fix this up right
+   in the app"). A build that stopped on a question - two QuickBooks customers that could be the bill-to, and the like -
+   is answered under its message: a tap on one of the choices the question names, or an answer typed in. The office keeps
+   it with the job and hands it to Claude with the next build of that kind (office script v146), and the build starts
+   again the way it was started - Build Initial Draft opens its parts list, a final draft taps its own button. */
+const FD_ASK={};
+function fdChoices_(q){
+  const gs=[...String(q||'').matchAll(/\(([^()]{3,160})\)/g)].map(m=>m[1]).filter(g=>/\sor\s/i.test(g));
+  if(!gs.length) return [];
+  const opts=gs[gs.length-1].split(/\s*,\s*(?:or\s+)?|\s+or\s+/i).map(x=>x.replace(/^(?:either|or)\s+/i,'').replace(/[?.!\s]+$/,'').trim()).filter(x=>x && x.length<=60);
+  return (opts.length>=2 && opts.length<=5) ? opts : [];
+}
+function fdChoiceTxt_(a, c){ return (/customer/i.test(a.q) && /\bbill/i.test(a.q)) ? 'Bill '+c : c.charAt(0).toUpperCase()+c.slice(1); }
+function fdAskHtml_(key){
+  const a=FD_ASK[key]; if(!a) return '';
+  const ch=fdChoices_(a.q);
+  return `<div class="card" data-fdask="${esc(key)}" style="margin:8px 0 0;padding:10px 12px;border-color:var(--accent2)">
+    <div class="small" style="font-weight:700">Answer it here — Claude gets your answer with the next build</div>
+    ${ch.map((c,i)=>`<button class="secondary" style="width:100%;margin-top:6px" onclick="fdAnswer_('${esc(key)}',${i})">${esc(fdChoiceTxt_(a,c))}</button>`).join('')}
+    <input id="fdAns_${esc(key)}" placeholder="${ch.length?'Or type your answer':'Type your answer'}" value="${esc(a.answer||'')}" autocomplete="off" style="margin-top:8px">
+    <button style="width:100%;margin-top:6px" onclick="fdAnswer_('${esc(key)}',-1)">Send my answer and build again</button>
+  </div>`;
+}
+/* the message under the button, and - when it stopped on something - the place to answer it */
+function fdNoteSet_(key, msg, st){
+  const n=fdNoteEl(key); if(!n) return;
+  n.textContent=msg;
+  const old=document.querySelector('[data-fdask="'+key+'"]'); if(old) old.remove();
+  if(!(st && st.state==='stopped' && isOffice())) return;
+  const r=st.result||{};
+  FD_ASK[key]={ po:st.po||'', jobSite:st.jobSite||'', q:String(r.note||''), from:r.from||'',
+    stage:(r.from==='initial' || (st.skip && st.stage!=='final')) ? 'initial' : 'final', answer:(st.answer&&st.answer.a)||'' };
+  n.insertAdjacentHTML('afterend', fdAskHtml_(key));
+}
+async function fdAnswer_(key, i){
+  const a=FD_ASK[key]; if(!a) return;
+  const ch=fdChoices_(a.q), ans = i>=0 ? fdChoiceTxt_(a, ch[i]||'') : val('fdAns_'+key).trim();
+  if(!ans) return toast('Type your answer, or tap one of the choices.');
+  if(!S.online) return toast('You need signal to send the answer.');
+  const box=document.querySelector('[data-fdask="'+key+'"]'), keep=box?box.innerHTML:'';
+  if(box) box.innerHTML='<p class="small muted" style="margin:0"><span class="spin"></span> Saving your answer…</p>';
+  try{ await api('buildAnswer',{po:a.po, jobSite:a.jobSite, question:a.q, answer:ans, stage:a.stage},{timeout:30000}); }
+  catch(e){ toast((e&&e.message)||'Your answer could not be saved — try again.', 6000); if(box) box.innerHTML=keep; return; }
+  a.answer=ans;
+  if(box) box.remove();
+  const n=fdNoteEl(key); if(n) n.textContent='Your answer: “'+ans+'”. It goes to Claude with the next build.';
+  toast('Answer saved — building again.', 4000);
+  if(a.from==='initial'){ openInvoiceList(reg({po:a.po, jobSite:a.jobSite})); return; }   // Build Initial Draft, as it was started
+  const b=fdBtn(key);
+  if(b){ b.disabled=false; b.click(); }
+  else reqInvoice(reg({po:a.po, jobSite:a.jobSite}), 'final', { textContent:'', disabled:false, setAttribute(){} });
+}
 /* v175 - SKIP THE INITIAL DRAFT (Paul, 28 Nov: "i want to be able to skip the initial draft if i want to to be
    able to invoice on the spot"). Build Final Draft on a job with no invoice in QuickBooks yet opens the parts
    list (the same one Build Initial Draft uses), then the office builds the invoice and starts the final draft on
@@ -4511,7 +4574,7 @@ function fdWatch(po, jobSite, t0, opt){
     if(FD_WATCH[key]!==w) return;
     clearTimeout(w.timer); delete FD_WATCH[key];
     const b=fdBtn(key); if(b){ b.textContent=words.btn; b.disabled=!!words.ok; }
-    const n=fdNoteEl(key); if(n) n.textContent=words.msg;
+    const n=fdNoteEl(key); if(n) fdNoteSet_(key, words.msg, st);   // v180 - with the place to answer it
     if(words.ok && st && st.result && st.result.invoiceNo) fdQbSet_(key, st.result.invoiceNo);   // v175 - the job has its invoice now
     // The whole answer is under the button when the sheet is still open; a short pop-up then, so it
     // does not cover it. With the sheet closed the pop-up is the only place to say it, so it says it all.
@@ -4554,6 +4617,9 @@ function fdPeek(po, jobSite){
   api('finalStatus',{po:po, jobSite:jobSite, withQb:1},{bg:true, timeout:30000}).then(st=>{
     if(!st) return;
     if(st.qb!=null) fdQbSet_(key, st.qb);                                    // v175 - is there an invoice yet?
+    if(st.state==='building' && st.initial){   // v180 - a Build Initial Draft running (office script v146)
+      const n0=fdNoteEl(key); if(n0) n0.textContent='Claude is building the initial draft'+(st.requestedAt?' (started '+fmtTime(st.requestedAt)+')':'')+' — it is usually in QuickBooks in a few minutes.';
+      return; }
     if(st.state==='building'){ fdWatch(po, jobSite, st.requestedAt?new Date(st.requestedAt).getTime():Date.now(), {skip:st.skip, stage:st.stage}); return; }
     const words=fdWords(st), n=fdNoteEl(key);
     if(words && n && (st.state==='built'||st.state==='already')){
@@ -4562,7 +4628,7 @@ function fdPeek(po, jobSite){
       // Nor "not sent": it may have gone out since.
       n.textContent=(st.state==='built' ? 'Final draft built'+(when?' '+when:'') : 'Already a final draft'+(when?' when checked '+when:''))+'.'
         +(r.closeIssue&&r.closeNote?' ⚠ '+r.closeNote:'');
-    } else if(words && n && st.requestedAt){ n.textContent=words.msg; }
+    } else if(words && n && (st.requestedAt || (st.state==='stopped' && st.result && st.result.from==='initial' && st.qb===''))){ fdNoteSet_(key, words.msg, st); }   // v180
   }).catch(()=>{});
 }
 async function heldUndo(id, item){
@@ -4841,7 +4907,7 @@ function invHoursHtml_(L){
       tag=`<span style="color:var(--needs-ink);font-weight:700">waiting for approval — not billed until approved</span>`;
       if(ap) act=`<button class="secondary" style="padding:6px 10px;margin-top:4px" onclick="event.stopPropagation();invHoursApprove_(${i})">✓ Approve</button>`;
     } else tag=`<span style="color:#15803d">✓ billed</span>`;
-    if(r.ahead) tag+=` <span style="color:var(--navy);font-weight:700">· ⏩ clocked out ahead at ${esc(fmtTime(r.ahead.tapAt))}</span>`+(r.ahead.cutAt?` <span class="small muted">(cut short at ${esc(fmtTime(r.ahead.cutAt))})</span>`:'');
+    if(r.ahead) tag+=` <span style="color:var(--navy);font-weight:700">· ⏩ clocked out ahead at ${esc(fmtTime(r.ahead.tapAt))}</span>`+(r.ahead.cutAt?` <span class="small muted">(cut short at ${esc(fmtTime(r.ahead.cutAt))})</span>`:r.ahead.changedAt?` <span class="small muted">(finish changed since)</span>`:'');
     return `<div class="list-item" style="padding:6px 0${ap?';cursor:pointer':''}" ${ap?`onclick="invHoursEdit_(${i})"`:''}>
       <div class="row between" style="gap:8px"><span class="small">${esc(when)}</span><b class="small" style="white-space:nowrap">${r.open?'—':Number(r.hours).toFixed(2)+' h'}</b></div>
       <div class="small">${tag}</div>${act}</div>`;
@@ -8054,7 +8120,8 @@ function renderPicker(){
   sheet(`
     <h2>${pickerState.isSwitch?'Switch to…':'Clock in'}</h2>
     ${ahd?`<div class="jm-q" style="margin:4px 0 8px"><b>⏩ You clocked out ahead to ${esc(fmtTime(ahd.ClockOut))}</b>${ahd['Customer/Job Site']?' on '+esc(ahd['Customer/Job Site']):''}.
-      <div class="small">Clocking in now ends that shift when you clock in instead, so no time counts twice. The office is told.</div></div>`:''}
+      <div class="small">Clocking in now ends that shift when you clock in instead, so no time counts twice. The office is told.</div>
+      <div class="small" style="margin-top:4px"><a href="#" onclick="aheadChange_();return false" style="color:var(--accent2)">✎ Change that finish time instead</a></div></div>`:''}
     ${pickerState.poNumber?`<div class="banner sync">Selected: <b>${esc(pickerState.poNumber)}</b> · ${esc(pickerState.jobSite)}</div>`:''}
     <label>Open jobs — tap the one you're working on</label>
     <div id="poList" style="max-height:34vh;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:0 12px">${poListHtml('')}</div>
@@ -8264,6 +8331,25 @@ const CLOCKOUT_AHEAD_NOTICE_MIN = 30;
 function aheadMinTxt_(min){ min=Math.max(0,Math.round(Number(min)||0)); const h=Math.floor(min/60), m=min%60;
   return h ? `${h} h${m?' '+m+' min':''}` : `${m} min`; }
 function dayShort_(iso){ if(!iso) return ''; return new Date(iso).toLocaleDateString([],{month:'short',day:'numeric'}); }
+/* v180 - CHANGING IT (Paul, 28 Nov: "advance clock out should be editable by the staff, sometimes to account for travel
+   etc. make this a rule for everywhere"). Wherever a clock-out set ahead shows - the Clock screen, Today's clock card,
+   the Clock in screen - "Change" opens it in Edit entry. A person's own change to it, that day and only to the
+   clock-out (the notes may come with it), is kept as it stands and stays counted, and the admins are told on Today
+   (office script v146); setting a clock-out ahead in Edit entry is clocking out ahead too. Anything else changed, or
+   changed on a later day, goes for approval as before. The phone remembers which of its shifts it clocked out ahead,
+   so Edit entry can say so once the time has passed. */
+function aheadIds_(){ try{ const l=JSON.parse(localStorage.getItem('pcwAheadIds')||'[]'); return Array.isArray(l)?l:[]; }catch(e){ return []; } }
+function aheadMark_(id){ if(!id) return; try{ const old=localDateStr(new Date(Date.now()-3*864e5));
+  const l=aheadIds_().filter(x=>x && x.id!==id && String(x.day||'')>=old); l.push({id:String(id), day:localDateStr(new Date())});
+  localStorage.setItem('pcwAheadIds', JSON.stringify(l.slice(-30))); }catch(e){} }
+function aheadIdsHas_(id){ return !!id && aheadIds_().some(x=>x && x.id===String(id)); }
+/* my own shift from today, clocked out ahead (still running past now, or remembered as set ahead) */
+function aheadShift_(e, ref){
+  if(!e || !e.ClockIn || !e.ClockOut || e.Source==='manual') return false;   // time added by hand is never clocked out ahead
+  if(localDateStr(new Date(e.ClockIn))!==localDateStr(new Date())) return false;
+  return new Date(e.ClockOut).getTime()>Date.now()+60000 || !!(ref&&ref.ahead) || aheadIdsHas_(e.EntryID);
+}
+function aheadChange_(){ const a=aheadEntry_(); if(!a) return; openEditEntry(reg({ e:a, employeeEmail:S.me.email, ahead:true })); }
 /* my own last shift, clocked out ahead and still running past now (the office ends it at my next clock-in) */
 function aheadEntry_(){
   const now=Date.now();
@@ -8765,7 +8851,7 @@ function coAskAhead_(){
     <div style="font-size:2.2rem">⏩</div>
     <h2>Clock out ahead?</h2>
     <p>Your clock-out is set to <b>${esc(to)}</b> — ${esc(aheadMinTxt_(c.aheadMin))} from now.</p>
-    <p class="small muted">Your hours count to ${esc(to)} right away, so they can go on the invoice now. The office is told you clocked out ahead. If you finish at another time, fix it in your entries.</p>
+    <p class="small muted">Your hours count to ${esc(to)} right away, so they can go on the invoice now. The office is told you clocked out ahead. Finish at another time — the drive back, say? Change it today on the Clock screen and it still counts.</p>
     <button style="width:100%;margin-top:8px" onclick="coAheadYes_()">⏩ Yes, clock out ahead to ${esc(to)}</button>
     <button class="secondary" style="width:100%;margin-top:8px" onclick="renderClockOutReview()">← Change the time</button>
   </div>`);
@@ -8900,7 +8986,7 @@ async function coCommit_(){
   if (c.aheadOk){ const hd=document.getElementById('coHead');
     if (hd) hd.insertAdjacentHTML('afterend', `<p class="small" style="margin:4px 0 0;color:var(--navy);font-weight:700">⏩ Clocked out ahead to ${esc(fmtTime(c.outAt))} — the office has been told.</p>`); }
   const p={ entryId:c.entryId, at:c.outAt, gps:c.gps, notes:c.notes, breakMin:bmin };
-  if (c.aheadOk){ p.ahead=true; p.tapAt=c.tapAt||new Date().toISOString(); }   // v179 - set ahead on purpose: kept as set
+  if (c.aheadOk){ p.ahead=true; p.tapAt=c.tapAt||new Date().toISOString(); aheadMark_(c.entryId); }   // v179 - set ahead on purpose: kept as set (v180: remembered)
   if (c.inEdited) p.clockInAt=c.inAt;
   if (c.jobEdited){ p.jobSite=c.jobSite; p.poNumber=c.poNumber; p.company=c.company; }
   let r=null;
@@ -9144,9 +9230,10 @@ function openEditEntry(k, todayK){
      you section should automatically be saved, not go back to Requests"). An approver's fix from
      there is approved as it is saved and the row leaves Today at the tap. */
   const fromToday = (todayK && canApprove()) ? (dereg(todayK)||{}) : null;
+  const own = lc(ref.employeeEmail||S.me.email)===lc(S.me.email);   // v180
   edState={ e, employeeEmail:ref.employeeEmail,
     jobSite:e['Customer/Job Site']||'', poNumber:e['PO#']||'', company:e.Company||'',
-    jobEdited:false, items:[], fromToday, ilBack:!!ref.ilBack };   // v179 - ilBack: opened from the parts list's Hours on file
+    jobEdited:false, items:[], fromToday, ilBack:!!ref.ilBack, own, ahead: own && aheadShift_(e, ref) };   // v179 - ilBack: opened from the parts list's Hours on file
   loadMaterials();
   jpLoad(edState.poNumber, edState.jobSite||edState.company, true);   // v76 - this job's own PO parts
   custHydrateSync_();   // v75
@@ -9163,7 +9250,9 @@ function openEditEntry(k, todayK){
   const brkMin=Math.round((Number(e['Break Hrs'])||0)*60);
   const reflagNote = e.Status==='approved' && S.me.role!=='admin' && !fromToday;
   sheet(`<h2>Edit entry</h2>
-    ${reflagNote?'<p class="small muted">This entry was already approved — saving changes sends it back to an admin for re-approval.</p>':''}
+    ${edState.ahead?`<div class="jm-q" style="margin:4px 0 8px"><b>⏩ You clocked out ahead on this shift.</b>
+      <div class="small">Change the clock-out today — later for the drive back, earlier if you finished sooner — and your hours still count. The office is told. Changing anything else (the start, the break, the job) sends it for approval.</div></div>`
+      :(reflagNote?'<p class="small muted">This entry was already approved — saving changes sends it back to an admin for re-approval.</p>':'')}
     <div class="card" style="margin:10px 0">
       <div class="row between">
         <div><b id="edJobName">${esc(edState.jobSite||edState.company||'—')}</b>
@@ -9197,7 +9286,7 @@ function openEditEntry(k, todayK){
     <p class="small" id="edWorked" style="margin:4px 0 0"></p>
     <label>Notes</label><textarea id="eNotes" rows="2">${esc(e.Notes||'')}</textarea>
     <label>Why the change? <span class="muted">(whoever approves it sees this)</span></label>
-    <input id="eReason" placeholder="e.g. forgot to clock out, finished at 5:30" autocomplete="off">
+    <input id="eReason" placeholder="${edState.ahead?'e.g. the drive back to the shop':'e.g. forgot to clock out, finished at 5:30'}" autocomplete="off">
     <label>Materials used on this job</label>
     <div id="md_ed">${mdListHtml('ed')}</div>
     <div class="row" style="margin-top:14px">
@@ -9266,9 +9355,13 @@ function edCalc(){
   const over=localDateStr(dout)!==localDateStr(di);
   const hb=document.getElementById('eHours');   // v109 - the hours box follows the clock-out unless it is being typed
   if(hb && document.activeElement!==hb) hb.value=String(Math.round(net*100)/100);
+  const today=localDateStr(new Date()), later=dout.getTime()-Date.now();   // v180 - a clock-out set ahead
   box.innerHTML=`${fmtDur(gms)}${brk?` − ${brk} min break`:''} → <b>${net.toFixed(2)} hrs</b>`
     + (over?` <span class="pill pending">ends ${esc(fmtDay(dout.toISOString()))}</span>`:'')
-    + (gms>16*3600000?` ${bad('— over 16 hours on one entry')}`:'');
+    + (gms>16*3600000?` ${bad('— over 16 hours on one entry')}`:'')
+    + (later>60000 && localDateStr(dout)!==today ? `<br>${bad('A clock-out set ahead has to be later today.')}`
+       : (edState && edState.own && later>CLOCKOUT_AHEAD_NOTICE_MIN*60000 && localDateStr(di)===today)
+         ? `<br><span style="color:var(--navy);font-weight:700">⏩ Ahead of now — your hours count to ${esc(fmtTime(dout.toISOString()))}. The office is told.</span>` : '');
 }
 function edToggleJob(){ const d=document.getElementById('edJobPick'); if(!d) return;
   d.classList.toggle('hidden'); if(!d.classList.contains('hidden')) edJobFilter(val('edJobSearch')); }
@@ -9304,6 +9397,8 @@ async function submitEdit(){
   if(ov&&(!dout||isNaN(dout))){ toast('Pick the day and time they clocked out.'); return; }
   if(!dout && st.fromToday && !e.ClockOut){ toast('Type when they stopped (the Clocked out boxes), or the hours worked.', 6000); return; }
   if(dout&&!(dout>di)){ toast('The clock-out is before the clock-in — check the days.'); return; }
+  if(dout && dout.getTime()>Date.now()+60000 && localDateStr(dout)!==localDateStr(new Date())){   // v180
+    toast('A clock-out set ahead has to be later today — pick a time today.', 6000); return; }
   if(dout&&(dout-di)>16*3600000&&!st.longOk){
     st.longOk=true;
     toast(`That is ${((dout-di)/3600000).toFixed(1)} hours on one entry — tap Save again if that is right.`, 8000);
@@ -9313,10 +9408,16 @@ async function submitEdit(){
   const p={ entryId:e.EntryID, employeeEmail:st.employeeEmail, date,
     clockIn:di.toISOString(), clockOut:dout?dout.toISOString():undefined,
     notes:val('eNotes'), breakMin:Number(val('eBreak'))||0,
-    reason:val('eReason') };   // v80 - travels to the Edit Log and onto the approvals card
+    reason:val('eReason'), at:new Date().toISOString() };   // v80 - travels to the Edit Log and onto the approvals card; v180 - at: the tap
   if (st.jobEdited){ p.jobSite=st.jobSite; p.poNumber=st.poNumber; p.company=st.company; }
   const mats=st.items.slice();
   edState=null; closeSheet();
+  /* v180 - my own entry changes on the phone at the tap (the Clock screen's "clocked out ahead to" with it); the
+     office's answer and the next refresh put its own numbers in */
+  if (st.own && dout){ const i=(S.entries||[]).findIndex(x=>x.EntryID===e.EntryID);
+    if (i>=0){ const g=(dout-di)/3600000, net=Math.max(0, Math.round((g-p.breakMin/60)*100)/100);
+      S.entries[i]={ ...S.entries[i], ClockIn:p.clockIn, ClockOut:p.clockOut, Notes:p.notes, Hours:net, 'Gross Hours':Math.round(g*100)/100, 'Break Hrs':Math.round(p.breakMin/60*100)/100||'' };
+      if (!st.fromToday) render(); } }
   if (st.ilBack && invList) setTimeout(()=>invReopen_(true), 0);   // v179 - back to the parts list; its hours re-read once saved
   /* v118 - a fix from Needs you leaves the list at the tap; it comes back if the office says no. */
   const ft=st.fromToday, snapT=(ft&&S.today)?JSON.parse(JSON.stringify(S.today)):null;
@@ -9329,15 +9430,19 @@ async function submitEdit(){
     if (mats.length) apiMutate('logMaterials',{ entryId:e.EntryID,
       jobSite:(p.jobSite!==undefined?p.jobSite:e['Customer/Job Site'])||st.company||'',
       poNumber:(p.poNumber!==undefined?p.poNumber:e['PO#'])||'', items:mats });
-    if (ft && r && (r.reflagged || r.queued || e.Status==='pending' || !e.ClockOut)){
+    // v180 - an approver's fix from the parts list's Hours on file is approved as it is saved too, like one from Needs you
+    const autoOk = ft || (st.ilBack && canApprove());
+    if (r && r.ahead) aheadMark_(e.EntryID);
+    if (autoOk && r && (r.reflagged || r.queued || e.Status==='pending' || !e.ClockOut)){
       // Approve it straight away (queued behind the edit when there is no signal, so it lands
       // after it). The office still logs who approved it and the before-and-after.
       toast(r.queued ? 'Saved and approved (will sync)' : 'Saved and approved');
       officeDo_('approveEntry', {employeeEmail:st.employeeEmail, entryId:e.EntryID},
         ()=>{ toast('Saved, but the approval did not go through - it is on the Requests tab.', 6000); if(canApprove()) loadApprovals(); },
-        ()=>{ if (isOffice()) loadToday(true); if (canApprove()) loadApprovals(); });
+        ()=>{ if (isOffice()) loadToday(true); if (canApprove()) loadApprovals(); if (st.ilBack && invList) invHoursAsk_(); });
     } else {
-      toast(r&&r.reflagged ? 'Saved — sent back for approval' : (r&&r.queued ? 'Saved (will sync)' : 'Saved'));
+      toast(r&&r.ahead ? 'Saved — your hours count to '+fmtTime(r.ahead.to)+'. The office is told.'   // v180
+        : r&&r.reflagged ? 'Saved — sent back for approval' : (r&&r.queued ? 'Saved (will sync)' : 'Saved'), r&&r.ahead?6000:undefined);
       if (ft && isOffice()) loadToday(true);
     }
   }catch(err){
@@ -11929,7 +12034,7 @@ function openApvDetail(k){
       ${row('Notes', e.Notes?esc(e.Notes):'<span class="muted">none</span>')}
       ${row('Status', `<span class="pill ${esc(e.Status)}">${esc(e.Status)}</span>`)}
     </div>
-    ${gpsBadge(e)}
+    ${gpsBadge(e, email)}
     ${media.length?`<p class="small" style="margin:6px 0 0"><a href="#" onclick="openMediaView('${k}');return false" style="color:var(--accent2)">📎 ${media.length} photo/video</a></p>`:''}
     ${editDiffHtml(e)||editNoDiffHtml(e)}
     <div class="row" style="margin-top:14px">
@@ -11955,7 +12060,7 @@ function approvalsHtml(){
       <div class="row between"><div><b>${esc(e._name||e._employee)}</b> <span class="pill pending">${tag}</span></div><span class="small muted">${fmtDay(e.ClockIn||e.Date)}</span></div>
       <div class="small">${esc(e['Customer/Job Site']||e.Company||'—')}${e['PO#']?` <span class="muted">PO ${esc(e['PO#'])}</span>`:''}</div>
       <div class="small muted">${fmtTime(e.ClockIn)}–${fmtTime(e.ClockOut)} · <b style="color:var(--text)">${e.Hours||'?'} hrs</b>${Number(e['Break Hrs'])?` (${(Number(e['Break Hrs'])*60).toFixed(0)} min break)`:''}</div>
-      ${gpsBadge(e)}
+      ${gpsBadge(e, e._employee)}
       ${e.Notes?`<div class="small">${esc(e.Notes)}</div>`:''}
       ${e._edit?editChangedLine(e):(changed?`<div class="small muted">✎ changed ${fmtDay(e['Last Edited At'])} ${fmtTime(e['Last Edited At'])} by ${esc(String(e['Last Edited By']||'').split('@')[0])}</div>`:'')}
       <div class="row" style="margin-top:6px">
