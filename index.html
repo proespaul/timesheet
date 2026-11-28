@@ -4531,11 +4531,49 @@ function fdAskHtml_(key){
     <button style="width:100%;margin-top:6px" onclick="fdAnswer_('${esc(key)}',-1)">Send my answer and build again</button>
   </div>`;
 }
+/* v182 - ALREADY IN QUICKBOOKS? (Paul, 28 Nov: Kate Morrison's #208 was built but the app never heard of it.) When a
+   straight-to-final build has been on its first step for 4 minutes, has no answer, or stopped because no invoice was
+   found, Paul can type the number QuickBooks gave the draft: the office puts it on the PO Log and starts the markup on it
+   (office script v148). The final-draft task's own guards still decide whether it may change anything. */
+const FD_NUM={};
+function fdNumOffer_(key, po, jobSite){
+  if(!isOffice() || document.querySelector('[data-fdnum="'+key+'"]')) return;
+  const n=fdNoteEl(key); if(!n) return;
+  FD_NUM[key]={po:po||'', jobSite:jobSite||''};
+  const guess=String(po||'').replace(/\D/g,'').slice(-3);
+  n.insertAdjacentHTML('afterend', `<div class="card" data-fdnum="${esc(key)}" style="margin:8px 0 0;padding:10px 12px">
+    <div class="small" style="font-weight:700">Already in QuickBooks? Type its invoice number and Claude puts the markup on it.</div>
+    <div class="row" style="gap:8px;margin-top:6px;align-items:center">
+      <input id="fdNum_${esc(key)}" inputmode="numeric" placeholder="${guess?'e.g. '+esc(guess):'Invoice number'}" autocomplete="off" style="flex:1;min-width:0">
+      <button style="flex:none" onclick="fdNumGo_('${esc(key)}')">Finish it</button></div></div>`);
+}
+async function fdNumGo_(key){
+  const a=FD_NUM[key]; if(!a) return;
+  const inv=val('fdNum_'+key).replace(/^#/,'').trim();
+  if(!/^\d{1,8}$/.test(inv)) return toast('Type the invoice number as QuickBooks shows it, e.g. 208.');
+  if(!S.online) return toast('You need signal for this.');
+  const box=document.querySelector('[data-fdnum="'+key+'"]'), keep=box?box.innerHTML:'';
+  if(box) box.innerHTML='<p class="small muted" style="margin:0"><span class="spin"></span> Recording #'+esc(inv)+'…</p>';
+  let r=null;
+  try{ r=await api('invoiceNumberSet',{po:a.po, jobSite:a.jobSite, invoiceNo:inv},{timeout:90000}); }
+  catch(e){ toast((e&&e.message)||'It could not be recorded — try again.', 6000); if(box) box.innerHTML=keep; return; }
+  if(box) box.remove();
+  fdQbSet_(key, inv);
+  if(r && (r.handedOver || r.fired || r.already)){
+    const w=FD_WATCH[key];
+    if(w){ w.stage='final'; w.skip=true; } else fdWatch(a.po, a.jobSite, Date.now(), r.handedOver?{skip:true, stage:'final'}:null);
+    const n=fdNoteEl(key); if(n) n.textContent='#'+inv+' is on the PO Log. Claude is putting the markup on it now — usually about a minute.';
+    toast('#'+inv+' recorded — Claude is putting the markup on it now.', 5000);
+  } else toast('#'+inv+' is on the PO Log, but the final draft did not start'+(r&&r.note?': '+r.note:'')+'. Tap Build Final Draft.', 8000);
+}
 /* the message under the button, and - when it stopped on something - the place to answer it */
 function fdNoteSet_(key, msg, st){
   const n=fdNoteEl(key); if(!n) return;
   n.textContent=msg;
   const old=document.querySelector('[data-fdask="'+key+'"]'); if(old) old.remove();
+  const oldN=document.querySelector('[data-fdnum="'+key+'"]'); if(oldN) oldN.remove();   // v182 - offered again below when it still fits
+  if(st && isOffice() && ((st.state==='noanswer' && st.skip) || (st.state==='stopped' && /no invoice numbered|build the initial draft first/i.test(String((st.result||{}).note||''))))){
+    fdNumOffer_(key, st.po||'', st.jobSite||''); return; }   // v182 - nothing to answer: the invoice number is what is missing
   if(!(st && st.state==='stopped' && isOffice())) return;
   const r=st.result||{};
   FD_ASK[key]={ po:st.po||'', jobSite:st.jobSite||'', q:String(r.note||''), from:r.from||'',
@@ -4603,11 +4641,13 @@ function fdWatch(po, jobSite, t0, opt){
       w.busy=false;
       if(FD_WATCH[key]!==w) return;
       if(st && st.state==='building'){ if(st.skip) w.skip=true; if(st.stage) w.stage=st.stage; }   // v175 - which of the two steps
+      if(w.skip && w.stage!=='final' && secs>=240) fdNumOffer_(key, po, jobSite);                // v182 - 4 minutes on step 1: already in QuickBooks?
       const words=st&&fdWords(st);
       if(words) return done(words, st);
     }
-    if(secs>(w.skip?1860:690)) return done({ok:false, btn:'⚠ No answer — tap to try again',
+    if(secs>(w.skip?1860:690)){ const sk=w.skip; done({ok:false, btn:'⚠ No answer — tap to try again',
       msg:'Claude has not answered after '+(w.skip?'30':'10')+' minutes. Look at the invoice in QuickBooks before tapping again.'});
+      if(sk) fdNumOffer_(key, po, jobSite); return; }   // v182
     w.timer=setTimeout(tick, 1000);
   };
   paint(); w.timer=setTimeout(tick, 1000);
