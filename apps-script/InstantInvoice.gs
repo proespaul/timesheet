@@ -1,5 +1,5 @@
 /**
- * InstantInvoice.gs - PCW/PRO Timesheet backend (v152)
+ * InstantInvoice.gs - PCW/PRO Timesheet backend (v152; v157 the audit's fixes)
  *
  * INVOICE ON THE SPOT (Paul, 28 Nov 2026: "find ways so we can build the invoices as instant as possible as
  * the crew finishes the job, invoices should be quickly accessible for them so that we could give them the
@@ -18,11 +18,16 @@
  *            quantities, at cost; ONE Materials line (item 3) at cost x the tier on the total parts cost
  *            (43 / 36 / 30 / 20 %), the permit fee inside it AT COST, described in plain words, no counts.
  *   tax      GST code 3 on every line, QuickBooks works the tax out (TaxExcluded).
- *   number   the PO's last three digits; taken by another customer -> the highest number in use + 1.
+ *   number   the PO's last three digits; taken by another job -> past both the highest invoice number and the highest
+ *            job number on the PO Log (v157), so it never lands on a number a waiting job will want.
+ *   terms    v157 - Net 30 with its due date, as on every invoice in the books (the customer's own terms if set).
  *   customer the PO Log's contact / company / email matched to QuickBooks; none -> created; two or more,
  *            or one of the names Paul always picks himself -> a question for Paul on Today (one tap).
  * Never sent (EmailStatus is never written), never a second invoice for a job, never a cost, markup or
  * supplier in front of the crew. A job that already has an invoice is left to Paul.
+ * v157 (Paul's audit, 29 Nov): a job not on the PO Log, or a receipt that may be on file twice, waits for Paul on Today;
+ * Paul is told what the crew changed; "already invoiced" needs real evidence; a typed answer picks a customer only by
+ * a whole name; the crew's screen reads the invoice's total (and whether it is paid) from QuickBooks each time.
  *
  * Off until Paul switches it on (Admin > QuickBooks > Invoices on the spot).
  */
@@ -36,7 +41,8 @@ var JF_ = {
   ASK: [/nampa foods/i, /teich?roeb|teiroeb/i, /rick findlay|better living/i, /lavergne|\bjacey\b/i, /apex contracting|polansky|justin baker/i,
         /peace country wagyu/i, /c4 holdings|craddock/i, /garant/i, /\bbyron\b/i],
   NOT_PRO: { pcw: 1, gng: 1, general: 1 },
-  BUSY_SECS: 240, REQ_SECS: 21600, WAIT_DAYS: 14
+  BUSY_SECS: 240, REQ_SECS: 21600, WAIT_DAYS: 14,
+  TERMS: { '1': 0, '2': 15, '3': 30, '4': 60 }, TERM_DEFAULT: '3'   // QuickBooks' terms: due on receipt, Net 15, Net 30, Net 60
 };
 
 /* The job's hours are read once per request (a crew member's own request reads them for the permission check,
@@ -51,18 +57,54 @@ function jfPay_() {
   var p = PropertiesService.getScriptProperties();
   return { etransfer: p.getProperty(JF_.ETRANSFER) || JF_.ETRANSFER_DEFAULT, card: p.getProperty(JF_.CARD) || JF_.CARD_DEFAULT };
 }
+/* v157 - THE PO LOG, read once per request: every job number on it (the highest decides where a taken invoice number
+ * moves to) and the invoice numbers written against each job (a number another job holds is that job's invoice). */
+var JF_LOG_ = null;
+function jfLogRows_() {
+  var ss = SpreadsheetApp.openById(CONFIG.PO_SPREADSHEET_ID), sh = poTab_(ss, CONFIG.PO_SHEET_NAME);
+  if (!sh) return [];
+  var hdr = poHeader_(sh, 'po number'), headerRow = hdr ? hdr.row : CONFIG.PO_HEADER_ROWS, last = sh.getLastRow();
+  if (last <= headerRow) return [];
+  var wide = Math.max(CONFIG.PO_NUMBER_COL, CONFIG.PO_QB_COL || 0);
+  return sh.getRange(headerRow + 1, 1, last - headerRow, wide).getValues().map(function (v) {
+    var qb = CONFIG.PO_QB_COL ? String(v[CONFIG.PO_QB_COL - 1] == null ? '' : v[CONFIG.PO_QB_COL - 1]) : '';
+    return { po: String(v[CONFIG.PO_NUMBER_COL - 1] || '').trim(), qb: qb.split(/[^A-Za-z0-9-]+/).filter(String) };
+  }).filter(function (r) { return r.po; });
+}
+function jfLog_() {
+  if (JF_LOG_) return JF_LOG_;
+  var out = { claimed: {}, maxSeq: 0 };
+  try {
+    jfLogRows_().forEach(function (r) {
+      var k = poKeyV_(r.po), m = /^[A-Z]+\d{2}(\d{3,})$/.exec(k);
+      if (m && Number(m[1]) > out.maxSeq) out.maxSeq = Number(m[1]);
+      (r.qb || []).forEach(function (n) { n = String(n).trim(); if (n && !out.claimed[n]) out.claimed[n] = k; });
+    });
+  } catch (e) {}
+  JF_LOG_ = out;
+  return out;
+}
+function jfReEsc_(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function jfPoRe_(po) { return new RegExp('(^|[^A-Za-z0-9])' + jfReEsc_(String(po || '').trim()) + '(?![A-Za-z0-9])', 'i'); }
+function jfAddDays_(ymd, days) { var a = String(ymd).split('-').map(Number); return new Date(Date.UTC(a[0], a[1] - 1, a[2] + (Number(days) || 0))).toISOString().slice(0, 10); }
+function jfQ_(n) { return String(Math.round((Number(n) || 0) * 1000) / 1000); }
+function jfRole_(rate) { return rate === JF_.RATE_J ? 'journeyman' : rate === JF_.RATE_A ? 'apprentice' : ''; }
 
 /* ---------------- the job ---------------- */
 function jfJob_(po, job) {
-  var row = null;
-  try { row = poFillMap_()[String(po || '').trim().toUpperCase()] || null; } catch (e) {}
+  var row = null, map = {};
+  try { map = poFillMap_() || {}; row = map[String(po || '').trim().toUpperCase()] || null; } catch (e) {}
+  // v157 - the job number as typed on the shift may differ by a space or a dash ("R 26213"): the same PO Log row
+  if (!row && po) { var want = poKeyV_(po); Object.keys(map).some(function (k) { if (poKeyV_(k) === want) { row = map[k]; return true; } return false; }); }
+  var onLog = !!row;
   var f = {}; try { f = poFacts_(po) || {}; } catch (e) {}
   row = row || {};
-  return { po: String(po || '').trim(), job: String(job || row.company || row.contact || '').trim(),
+  return { po: String(po || '').trim(), job: String(job || row.company || row.contact || '').trim(), onLog: onLog,
            contact: String(row.contact || '').trim(), company: String(row.company || '').trim(), email: String(row.email || f.email || '').trim(),
            phone: String(row.phone || '').trim(), address: String(row.address || '').trim(), status: String(row.status || '').trim(),
            qb: String(f.qb || '').trim() };
 }
+
 
 /* ---------------- the parts (with costs; never sent to the crew as they are) ----------------
  * One row per part: the job's supplier receipts grouped by our SKU (else the description), their quantities
@@ -70,7 +112,7 @@ function jfJob_(po, job) {
  * carries, at the price they were logged at. A permit fee is kept apart (at cost, never a crew line).
  * When Paul saved a parts list for the job (Build initial draft), its quantities are the starting point. */
 function jfParts_(po, job) {
-  var sys = jfSys_(), m = jobMaterials_(sys, { jobSite: job, poNumber: po }), map = {}, order = [], permits = [];
+  var sys = jfSys_(), m = jobMaterials_(sys, { jobSite: job, poNumber: po, withDups: true }), map = {}, order = [], permits = [];
   var names = {}; try { matRows_().rows.forEach(function (r) { var sk = String(r[M_SKU - 1] || '').trim().toUpperCase(); if (sk && !names[sk]) names[sk] = { name: String(r[M_DESC - 1] || '').trim(), unit: String(r[M_UNIT - 1] || '').trim(), price: Number(r[M_PRICE - 1]) || 0 }; }); } catch (e) {}
   var keyOf = function (sku, desc) { return String(sku || '').trim().toUpperCase() || ('D:' + lc_(desc)); };
   (m.bought || []).forEach(function (b) {
@@ -103,23 +145,27 @@ function jfParts_(po, job) {
   // Paul's saved parts list, if any: its quantities win, and his own extra lines come along at his cost
   var saved = null; try { saved = invoiceMaterials_(sys, { po: po, jobSite: job }); } catch (e) {}
   if (saved && saved.found) {
-    var sq = {}, extra = [];
+    var sq = {}, extra = [], zero = {}, onJob = {};
+    items.forEach(function (it) { onJob[it.k] = 1; });
     (saved.items || []).forEach(function (x) {
       if (isPermitSku_(x.sku)) return;
-      var isPo = !!(x.supplier || x.invoice) || x.bought != null;
       var k = keyOf(x.sku, x.desc);
-      if (isPo && map[k]) sq[k] = (sq[k] || 0) + (Number(x.qty) || 0);
+      // v157 - a line the job already has takes his quantity: a receipt's, and also a part the crew logged off the shelf
+      // that Paul put on his list too (it was billed twice: once as the crew's, once as his)
+      if (onJob[k]) sq[k] = (sq[k] || 0) + (Number(x.qty) || 0);
       else extra.push(x);
     });
-    (saved.zeros || []).forEach(function (z) { var k = keyOf(z.sku, z.desc); if (z.bought !== null && map[k] && sq[k] == null) sq[k] = 0; });
-    items.forEach(function (it) { if (sq[it.k] != null) it.qty = Math.max(0, sq[it.k]); });
+    (saved.zeros || []).forEach(function (z) { var k = keyOf(z.sku, z.desc); if (z.bought !== null && onJob[k] && sq[k] == null) { sq[k] = 0; zero[k] = 1; } });
+    items.forEach(function (it) { if (sq[it.k] != null) { it.qty = Math.max(0, sq[it.k]); if (zero[it.k] || !(it.qty > 0)) it.paulZero = true; } });
     extra.forEach(function (x, i) {
       var nm = names[String(x.sku || '').trim().toUpperCase()];
       items.push({ k: 'S' + i + ':' + keyOf(x.sku, x.desc), sku: String(x.sku || ''), desc: String(x.desc || ''), name: nm && nm.name ? nm.name : String(x.desc || ''),
                    uom: String(x.uom || (nm && nm.unit) || ''), bought: 0, unit: x.unit == null ? (nm ? nm.price : 0) : Number(x.unit), qty: Number(x.qty) || 0, from: 'saved', sups: [], invs: [] });
     });
   }
-  return { items: items, permits: permits, savedAt: saved && saved.found ? saved.savedAt : '' };
+  // v157 - where each quantity starts, so Paul can be told what the crew changed (jfBuild_)
+  items.forEach(function (it) { it.start = Math.max(0, Number(it.qty) || 0); });
+  return { items: items, permits: permits, savedAt: saved && saved.found ? saved.savedAt : '', dups: (m && m.dups) || [] };
 }
 /* What the crew may see of the list: the part, how many, the unit. No cost, supplier or invoice. */
 function jfPublic_(items) {
@@ -223,6 +269,22 @@ function jfAiOk_(input, n) {
   if (!shared && !(nums.length && nums.every(function (x) { return have.indexOf(x) >= 0; }))) return '';   // shares nothing with the part
   return n.replace(JF_BRANDS_, ' ').replace(/\s+/g, ' ').trim();
 }
+/* One question to Gemini: {name: {n, k}} for the names it answered in a way that passes the checks (jfAiOk_). */
+function jfAiAsk_(need) {
+  var r = geminiGenerate_({ contents: [{ parts: [{ text: JF_NAME_PROMPT_ + '\n\nINPUT:\n' + need.map(function (n, i) { return (i + 1) + '. ' + n; }).join('\n') }] }],
+                            generationConfig: { temperature: 0, responseMimeType: 'application/json' } });
+  var c = r && r.candidates && r.candidates[0], parts = (c && c.content && c.content.parts) || [];
+  // v157 - every text part but a "thought" (a model may answer in more than one part), and only the JSON in it
+  var txt = parts.filter(function (p) { return p && !p.thought && typeof p.text === 'string'; }).map(function (p) { return p.text; }).join('');
+  var a = txt.indexOf('{'), b = txt.lastIndexOf('}'), arr = [], out = {};
+  if (a >= 0 && b > a) arr = (JSON.parse(txt.slice(a, b + 1)) || {}).items || [];
+  arr.forEach(function (x) {
+    var i = Number(x && x.i) - 1, n = need[i]; if (!n || out[n]) return;
+    var nm = jfAiOk_(n, x.n); if (!nm) return;
+    out[n] = { n: nm, k: /^(part|misc|tool)$/.test(x.k) ? x.k : 'part' };
+  });
+  return out;
+}
 function jfAiNames_(names) {
   var out = {}, need = [], cache = null, keyOf = {};
   try { cache = CacheService.getScriptCache(); } catch (e) {}
@@ -230,20 +292,15 @@ function jfAiNames_(names) {
   var got = {}; try { if (cache && names.length) got = cache.getAll(names.map(function (n) { return keyOf[n]; })) || {}; } catch (e) {}
   names.forEach(function (n) { var v = got[keyOf[n]]; if (v) { try { out[n] = JSON.parse(v); return; } catch (e) {} } if (need.indexOf(n) < 0) need.push(n); });
   if (!need.length) return out;
-  try {
-    var r = geminiGenerate_({ contents: [{ parts: [{ text: JF_NAME_PROMPT_ + '\n\nINPUT:\n' + need.map(function (n, i) { return (i + 1) + '. ' + n; }).join('\n') }] }],
-                              generationConfig: { temperature: 0, responseMimeType: 'application/json' } });
-    var c = r && r.candidates && r.candidates[0], txt = c && c.content && c.content.parts && c.content.parts[0] && c.content.parts[0].text;
-    var arr = (JSON.parse(String(txt || '{}').replace(/^```(json)?|```$/g, '')) || {}).items || [], put = {};
-    arr.forEach(function (a) {
-      var i = Number(a && a.i) - 1, n = need[i]; if (!n || out[n]) return;
-      var nm = jfAiOk_(n, a.n); if (!nm) return;
-      out[n] = { n: nm, k: /^(part|misc|tool)$/.test(a.k) ? a.k : 'part' }; put[keyOf[n]] = JSON.stringify(out[n]);
-    });
-    try { if (cache && Object.keys(put).length) cache.putAll(put, 21600); } catch (e) {}
-  } catch (e) {}
+  var ans = {}; try { ans = jfAiAsk_(need); } catch (e) {}
+  // v157 - nothing back at all (R26172 on 28 Nov: the plain cleanup's words, a second try gave the AI's): once more
+  if (!Object.keys(ans).length) { try { Utilities.sleep(800); } catch (e) {} try { ans = jfAiAsk_(need); } catch (e) {} }
+  var put = {};
+  Object.keys(ans).forEach(function (n) { out[n] = ans[n]; put[keyOf[n]] = JSON.stringify(ans[n]); });
+  try { if (cache && Object.keys(put).length) cache.putAll(put, 21600); } catch (e) {}
   return out;
 }
+
 /* a part's kind on the invoice: "tool" (left off, Paul told), "misc" (into Misc.), or "part" */
 function jfKind_(raw, names) {
   var ai = (names || {})[raw], nm = ai ? ai.n : jfCustName_(raw);
@@ -334,8 +391,8 @@ function jfNotes_(list) {
   return s;
 }
 function jfHours_(po, job) {
-  var sys = jfSys_(), hf = jfHoursOnFile_(po, job), emps = {};
-  listEmployees_(sys).employees.forEach(function (e) { emps[lc_(e.email)] = e; });
+  var sys = jfSys_(), hf = jfHoursOnFile_(po, job), emps = {}, rates = {};
+  listEmployees_(sys).employees.forEach(function (e) { emps[lc_(e.email)] = e; rates[lc_(e.email)] = Number(e.permissions && e.permissions.chargeRate) || 0; });
   var people = {}, order = [], said = [];
   (hf.entries || []).slice().reverse().forEach(function (e) {           // oldest first, for the description
     if (e.open) return;
@@ -366,7 +423,7 @@ function jfHours_(po, job) {
   var lines = [];
   if (j.hours > 0) lines.push({ role: 'journeyman', item: JF_.ITEM_J, rate: JF_.RATE_J, qty: j.hours, desc: jDesc });
   if (a.hours > 0) lines.push({ role: 'apprentice', item: JF_.ITEM_A, rate: JF_.RATE_A, qty: a.hours, desc: jDesc || shared });
-  return { lines: lines, open: hf.open || [], pending: jfR2_(pending), people: ppl, unknown: unknown,
+  return { lines: lines, open: hf.open || [], pending: jfR2_(pending), people: ppl, unknown: unknown, rates: rates,
            bare: j.hours > 0 && a.hours > 0 && !jDesc && !!shared };
 }
 
@@ -377,15 +434,47 @@ function jfCustomers_() {
   if (c) { try { return JSON.parse(c); } catch (e) {} }
   var list = [], start = 1;
   for (var page = 0; page < 5; page++) {
-    var r = qboQuery_('select Id, DisplayName, CompanyName, PrimaryEmailAddr, PrimaryPhone, Active, Balance from Customer startposition ' + start + ' maxresults 1000');
+    var r = qboQuery_('select Id, DisplayName, CompanyName, PrimaryEmailAddr, PrimaryPhone, Active, Balance, SalesTermRef from Customer startposition ' + start + ' maxresults 1000');
     var got = r.Customer || [];
     got.forEach(function (x) { list.push({ id: String(x.Id), name: String(x.DisplayName || ''), company: String(x.CompanyName || ''),
       email: String((x.PrimaryEmailAddr && x.PrimaryEmailAddr.Address) || ''), phone: String((x.PrimaryPhone && x.PrimaryPhone.FreeFormNumber) || ''),
-      active: x.Active !== false, balance: Number(x.Balance) || 0 }); });
+      active: x.Active !== false, balance: Number(x.Balance) || 0, terms: String((x.SalesTermRef && x.SalesTermRef.value) || '') }); });
     if (got.length < 1000) break; start += 1000;
   }
   try { CacheService.getScriptCache().put('jfCust', JSON.stringify(list), 300); } catch (e) {}
   return list;
+}
+/* v157 - Paul's typed answer picks a customer only by a whole name: one of this job's own candidates (named in the
+ * answer, or the only one sharing a name word with it), or a customer whose whole name is the answer or sits in it as
+ * whole words. "Byron" on Lana Wagstaff's job is Byron Brent; "60-space" is never "Spa", "relevant" never "Eva". */
+var JF_ANS_STOP_ = { bill: 1, billed: 1, invoice: 1, the: 1, and: 1, for: 1, use: 1, pick: 1, customer: 1, owner: 1, please: 1, same: 1, job: 1,
+  send: 1, one: 1, this: 1, that: 1, him: 1, her: 1, them: 1, his: 1, their: 1, name: 1, under: 1, account: 1, should: 1, goes: 1, with: 1,
+  not: 1, but: 1, also: 1, put: 1, its: 1, it: 1 };
+function jfAnswerPick_(answer, all, byId, cands) {
+  var a = String(answer || '').trim(); if (!a) return null;
+  if (byId[a]) return byId[a];                                       // a pick by id (the buttons on Today)
+  var nA = jfNorm_(a); if (!nA) return null;
+  var sp = ' ' + nA + ' ', has = function (name) { var n = jfNorm_(name); return n && sp.indexOf(' ' + n + ' ') >= 0 ? n.length : 0; };
+  var longest = function (list, min) {                               // the longest whole name in the answer; a tie is no answer
+    var best = null, len = 0, tie = false;
+    list.forEach(function (c) { var l = Math.max(has(c.name), has(c.company)); if (l < (min || 1)) return;
+      if (l > len) { best = c; len = l; tie = false; } else if (l === len && best && best.id !== c.id) tie = true; });
+    return tie ? null : best;
+  };
+  var inCand = longest(cands); if (inCand) return inCand;           // 1. one of this job's candidates, named in full
+  var words = nA.split(' ').filter(function (w) { return w.length >= 3 && !JF_ANS_STOP_[w]; });
+  var cw = function (c) { return (jfNorm_(c.name) + ' ' + jfNorm_(c.company)).split(' '); };
+  if (words.length) {                                                // 2. the one candidate holding every word of it ("Byron", "Lana")
+    var all1 = cands.filter(function (c) { var w = cw(c); return words.every(function (x) { return w.indexOf(x) >= 0; }); });
+    if (all1.length === 1) return all1[0];
+  }
+  var exact = all.filter(function (c) { return jfNorm_(c.name) === nA; });
+  if (exact.length === 1) return exact[0];                           // 3. a customer's whole name, exactly
+  if (words.length) {                                                // 4. the one candidate sharing a word with it ("byron pays")
+    var hits = cands.filter(function (c) { var w = cw(c); return words.some(function (x) { return w.indexOf(x) >= 0; }); });
+    if (hits.length === 1) return hits[0];
+  }
+  return longest(all, 5);                                            // 5. any customer's whole name in it (5 letters or more)
 }
 /* {id, name, email} for the bill-to, or {ask, choices} when Paul has to pick, or {create: true}. */
 function jfCustomer_(J, answer) {
@@ -393,21 +482,25 @@ function jfCustomer_(J, answer) {
   all.forEach(function (c) { byId[c.id] = c; });
   var paren = /\(([^)]*)\)/.exec(J.company + ' ' + J.contact), billName = '';
   if (paren && /invoice to|bill to/i.test(paren[1])) billName = (J.company.indexOf(paren[0]) >= 0 ? J.company : J.contact).replace(paren[0], '').trim();
-  if (answer) {                                                      // Paul picked one (Today, or the earlier build's answer box)
-    var picked = byId[String(answer)] || all.filter(function (c) { return lc_(answer).indexOf(lc_(c.name)) >= 0 && c.name.length > 2; })
-      .sort(function (x, y) { return y.name.length - x.name.length; })[0];
-    if (picked) return picked;
-  }
-  if (billName) { var bn = all.filter(function (c) { return jfNorm_(c.name) === jfNorm_(billName); }); if (bn.length === 1) return bn[0]; }
-  for (var i = 0; i < JF_.ALIAS.length; i++) if (JF_.ALIAS[i][0].test(J.company + ' ' + J.job) && byId[JF_.ALIAS[i][1]]) return byId[JF_.ALIAS[i][1]];
-  var nContact = jfNorm_(J.contact), nCompany = jfNorm_(J.company), em = lc_(J.email), cand = {}, add = function (c) { cand[c.id] = c; };
+  // v157 - a note in brackets on the PO Log ("Byron Brent (owner)", "Felix Gomes (job contact Siya Gomes)") is not the name
+  var bare = function (s) { return String(s || '').replace(/\s*\([^)]*\)\s*/g, ' ').trim(); };
+  var nContact = jfNorm_(bare(J.contact)), nCompany = jfNorm_(bare(J.company)), em = lc_(J.email), cand = {}, add = function (c) { cand[c.id] = c; };
   all.forEach(function (c) {
     var nn = jfNorm_(c.name), nc = jfNorm_(c.company);
     if (nContact && (nn === nContact)) add(c);
     if (nCompany && (nn === nCompany || nc === nCompany)) add(c);
     if (em && lc_(c.email) === em) add(c);
   });
+  var bn = billName ? all.filter(function (c) { return jfNorm_(c.name) === jfNorm_(billName); }) : [], al = null;
+  for (var i = 0; i < JF_.ALIAS.length; i++) if (JF_.ALIAS[i][0].test(J.company + ' ' + J.job) && byId[JF_.ALIAS[i][1]]) { al = byId[JF_.ALIAS[i][1]]; break; }
   var list = Object.keys(cand).map(function (k) { return cand[k]; });
+  if (answer) {                                                      // Paul picked one (Today, or the earlier build's answer box)
+    var ansList = list.slice(); bn.concat(al ? [al] : []).forEach(function (c) { if (!cand[c.id]) ansList.push(c); });
+    var picked = jfAnswerPick_(answer, all, byId, ansList);
+    if (picked) return picked;
+  }
+  if (bn.length === 1) return bn[0];
+  if (al) return al;
   var askAll = JF_.ASK.some(function (re) { return re.test(J.company + ' ' + J.contact) || list.some(function (c) { return re.test(c.name + ' ' + c.company); }); });
   if (list.length === 1 && !askAll) return list[0];
   if (!list.length && !askAll) return { create: true };
@@ -416,6 +509,7 @@ function jfCustomer_(J, answer) {
     .slice(0, 4).map(function (c) { return { id: c.id, name: c.name }; });
   return { ask: 'Which QuickBooks customer should this invoice go to?', choices: choices };
 }
+
 function jfCreateCustomer_(J) {
   var name = (J.contact || J.company || J.job).replace(/\s*\([^)]*\)\s*/g, ' ').trim();
   var body = { DisplayName: name.slice(0, 100), Notes: 'Created from PO ' + J.po + ' by the timesheet app (invoice on the spot).' };
@@ -429,35 +523,51 @@ function jfCreateCustomer_(J) {
 }
 
 /* ---------------- the invoice number ---------------- */
-function jfSameJob_(inv, J, custId) {
-  var memo = String((inv.CustomerMemo && inv.CustomerMemo.value) || '') + ' ' + String(inv.PrivateNote || '');
-  if (J.po && memo.toUpperCase().indexOf(J.po.toUpperCase()) >= 0) return true;
-  if (custId && inv.CustomerRef && String(inv.CustomerRef.value) === String(custId)) return true;
-  var words = (J.job + ' ' + J.contact + ' ' + J.company).toLowerCase().match(/[a-z]{3,}/g) || [], stop = { the: 1, and: 1, inc: 1, ltd: 1, company: 1, services: 1, invoice: 1, that: 1, name: 1 };
-  var cn = String((inv.CustomerRef && inv.CustomerRef.name) || '').toLowerCase();
-  return words.some(function (w) { return !stop[w] && new RegExp('\\b' + w + '\\b').test(cn); });
+/* v157 - is the invoice that holds the job's number THIS job's? Yes when its memo names the job, or (nothing saying
+ * otherwise) it is the same customer's. No when its memo names another job, when another job on the PO Log carries that
+ * number, or when it is another customer's. (v152 also said yes for any word the names shared: an invoice of Chris
+ * Johnson's would have stopped a job for a new "Chris Baker" as "already invoiced".) */
+function jfWhose_(inv, J, custId, claimed) {
+  var memo = String((inv.CustomerMemo && inv.CustomerMemo.value) || '') + ' ' + String(inv.PrivateNote || ''), me = poKeyV_(J.po), doc = String(inv.DocNumber || '').trim();
+  if (me && jfPoRe_(J.po).test(memo)) return { mine: true };
+  var other = /(^|[^A-Za-z0-9])([RCIM])\s?-?(\d{5,})(?![0-9])/i.exec(memo);
+  if (other && poKeyV_(other[2] + other[3]) !== me) return { mine: false, why: 'invoice ' + doc + ' is for job ' + other[2].toUpperCase() + other[3] };
+  var by = (claimed || {})[doc]; if (by && by !== me) return { mine: false, why: 'invoice ' + doc + ' is job ' + by + '\'s on the PO Log' };
+  if (custId && inv.CustomerRef && String(inv.CustomerRef.value) === String(custId)) return { mine: true };
+  return { mine: false, why: 'invoice ' + doc + ' belongs to another customer' };
 }
+function jfSameJob_(inv, J, custId) { return jfWhose_(inv, J, custId, jfLog_().claimed).mine; }
+
 function jfNumber_(J, custId) {
-  var want = String(J.po || '').replace(/\D/g, '').slice(-3);
+  var want = String(J.po || '').replace(/\D/g, '').slice(-3), LOG = jfLog_(), why = '';
   if (want) {
     var hit = (qboQuery_("select * from Invoice where DocNumber = '" + want + "'").Invoice || []);
     if (!hit.length) return { doc: want };
-    var mine = hit.filter(function (inv) { return jfSameJob_(inv, J, custId); });
-    if (mine.length) return { existing: mine[0] };
+    for (var h = 0; h < hit.length; h++) { var w = jfWhose_(hit[h], J, custId, LOG.claimed); if (w.mine) return { existing: hit[h] }; if (!why) why = w.why; }
   }
-  var max = 0, start = 1;
+  // The number is another job's. Every invoice is read once: for the highest ordinary number, and (v157) for an invoice
+  // an earlier tap already made for THIS job under another number (QuickBooks saved it but its answer never came back).
+  var max = 0, start = 1, re = J.po ? jfPoRe_(J.po) : null, earlier = null;
   for (var page = 0; page < 10; page++) {
-    var got = (qboQuery_('select DocNumber from Invoice startposition ' + start + ' maxresults 1000').Invoice || []);
-    got.forEach(function (i) { var n = Number(String(i.DocNumber || '').replace(/\D/g, '')); if (n > max && n < 100000) max = n; });
+    var got = (qboQuery_('select Id, DocNumber, CustomerRef, TxnDate, CustomerMemo, PrivateNote from Invoice startposition ' + start + ' maxresults 1000').Invoice || []);
+    got.forEach(function (i) {
+      var d = String(i.DocNumber || '').trim();
+      if (/^\d{3}$/.test(d) && Number(d) > max) max = Number(d);     // ordinary numbers only: one old "2301" made it 2302
+      if (re && !earlier && re.test(String((i.CustomerMemo && i.CustomerMemo.value) || '') + ' ' + String(i.PrivateNote || ''))) earlier = i;
+    });
     if (got.length < 1000) break; start += 1000;
   }
-  return { doc: String(max + 1), drifted: want, why: want ? 'invoice ' + want + ' belongs to another customer' : 'the job number has no digits' };
+  if (earlier) return { existing: earlier };
+  // past the highest invoice AND the highest job on the PO Log, so a waiting job's own number is never taken
+  var n = Math.max(max, LOG.maxSeq) + 1;
+  return { doc: n < 1000 ? ('00' + n).slice(-3) : String(n), drifted: want, why: want ? (why || 'invoice ' + want + ' is taken') : 'the job number has no digits' };
 }
+
 
 /* ---------------- what the crew see ---------------- */
 function jfCrew_(r) {
   var o = { po: r.po, jobSite: r.jobSite, customer: r.customer || '' };
-  ['built', 'already', 'stopped', 'busy', 'off', 'open', 'inv', 'total', 'reason', 'phone', 'email', 'pay', 'at', 'by'].forEach(function (k) { if (r[k] !== undefined) o[k] = r[k]; });
+  ['built', 'already', 'stopped', 'busy', 'off', 'open', 'inv', 'total', 'reason', 'phone', 'email', 'pay', 'at', 'by', 'balance', 'paid', 'voided', 'changed'].forEach(function (k) { if (r[k] !== undefined) o[k] = r[k]; });
   if (r.crewReason) o.reason = r.crewReason;                        // a rate or an office error stays with Paul
   return o;
 }
@@ -468,18 +578,20 @@ function jfMayFinish_(user, po, job) {
 
 /* action "jobFinishList": the job's parts as the crew may see them, and whether the invoice can be built now. */
 function jobFinishList_(user, p) {
-  JF_HF_ = {};
+  JF_HF_ = {}; JF_LOG_ = null;
   var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
   if (!po && !job) throw new Error('No job given.');
   if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
   var J = jfJob_(po, job), out = { po: po, jobSite: job || J.job, customer: J.contact || J.company || J.job, on: jfOn_() };
+  if (!po) out.noPo = true; else if (!J.onLog) out.noLog = true;      // v157 - Paul finishes these (jfBuild_)
   var prev = jfWaitGet_(po, job);
   if (prev) out.waiting = user.role === 'admin' ? { at: prev.at, by: prev.by, reason: prev.reason, question: prev.question || '', choices: prev.choices || [], items: prev.items || [], added: prev.added || [] }
                                                 : { at: prev.at, reason: prev.crewReason || 'Paul will finish this invoice.' };
-  var done = jfDoneGet_(po, job); if (done) out.done = jfCrew_(done);
+  var done = jfLive_(po, job, jfDoneGet_(po, job)); if (done) out.done = user.role === 'admin' ? done : jfCrew_(done);   // v157 - as QuickBooks has it now
   if (J.qb && !done) out.already = { inv: J.qb };
   var parts = jfParts_(po, job);
   out.items = jfPublic_(parts.items); out.permit = parts.permits.length > 0;
+  if (parts.dups.length) out.dupWarn = true;                          // v157 - a receipt that may be on file twice: Paul answers it first
   try { var hf = jfHoursOnFile_(po, job); out.open = (hf.open || []).map(function (o) { return { name: o.name, email: o.email, since: o.since, entryId: o.entryId }; }); } catch (e) { out.open = []; }
   try { out.hours = jfHoursView_(user, jfHours_(po, job)); } catch (e) { out.hours = { people: [], lines: [], error: String(e && e.message || e).slice(0, 200) }; }
   if (canSeePrices_(user)) out.costs = parts.items.map(function (it) { return { k: it.k, unit: jfR2_(it.unit) }; });
@@ -495,11 +607,12 @@ function jfHoursView_(user, H) {
   return {
     people: H.people.map(function (p) {
       var mine = lc_(p.email) === me;
-      return { name: p.name, email: p.email, me: mine, role: p.rate === JF_.RATE_J ? 'journeyman' : p.rate === JF_.RATE_A ? 'apprentice' : '',
+      return { name: p.name, email: p.email, me: mine, role: jfRole_(p.rate),
                raw: p.raw, billed: p.rounded, pending: p.pending, shifts: (mine || admin) ? p.shifts : undefined };
     }),
     lines: H.lines.map(function (l) { return { role: l.role, qty: l.qty }; }),
-    noRate: H.unknown.length > 0
+    noRate: H.unknown.length > 0,
+    myRole: jfRole_((H.rates || {})[me])        // v157 - so the phone can put the shift just closed in the right line at once
   };
 }
 /* v156 - THE ONE CLOSING THE JOB CLOCKS OUT THE CREW (Paul, 29 Nov: "whoever is closing the job has the option to
@@ -528,7 +641,8 @@ function jobFinishClockOut_(user, p) {
     var target = { email: lc_(o.email), name: emp.name || o.name, role: emp.role || 'employee', permissions: emp.permissions || {} };
     var pp = { entryId: id, at: at.toISOString(), ahead: at.getTime() > tap.getTime(), tapAt: tap.toISOString() };
     try {
-      var r = punchLock_(target, 'clockOut', pp, function () { return clockOut_(target, pp); });
+      // v157 - the shift says who closed it (Last Edited By, the office's Clocked out ahead notice), not the person
+      var r = punchLock_(target, 'clockOut', pp, function () { CO_BY_ = { email: lc_(user.email), name: user.name || user.email }; try { return clockOut_(target, pp); } finally { CO_BY_ = null; } });
       try { editLogSheet_().appendRow([newId_(), new Date().toISOString(), id, target.email, user.email,
           'clocked out at Job finished by ' + (user.name || user.email), 'Clock out', 'on the clock', editShow_(at.toISOString(), 'time')]); } catch (eL) {}
       done.push({ entryId: id, name: target.name, ok: true, hours: Number(r && r.hours) || 0, to: at.toISOString() });
@@ -565,14 +679,16 @@ function jobFinishHold_(user, p) {
 /* action "jobFinish": build the final invoice now. p: { po, jobSite, items:[{k, qty}], added:[{sku, qty}], reqId,
  * customerId (Paul's pick, admins only) }. Answers what the crew may see; admins also get the figures. */
 function jobFinish_(user, p) {
-  JF_HF_ = {};
+  JF_HF_ = {}; JF_LOG_ = null;
   var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim(), reqId = String(p.reqId || '').slice(0, 60);
   if (!po && !job) throw new Error('No job given.');
   if (!jfOn_()) return jfCrew_({ po: po, jobSite: job, off: true, reason: 'Invoices on the spot are switched off. Paul builds this one.' });
+  // v157 - a shift with no job number ("Shop", "New one") is not a customer's job: nothing to bill on the spot
+  if (!po) return jfCrew_({ po: po, jobSite: job, stopped: true, reason: 'This shift has no job number, so it can\'t be invoiced on the spot. Paul invoices it.' });
   if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
   var cache = CacheService.getScriptCache();
   if (reqId) { var was = cache.get('jfReq_' + reqId); if (was) { var w = JSON.parse(was); return user.role === 'admin' ? w : jfCrew_(w); } }
-  var done = jfDoneGet_(po, job);
+  var done = jfLive_(po, job, jfDoneGet_(po, job));
   if (done) return user.role === 'admin' ? done : jfCrew_(done);
   var busyKey = 'jfBusy_' + fdKey_(po, job), mine = false;
   withLock_(function () { if (!cache.get(busyKey)) { cache.put(busyKey, String(Date.now()), JF_.BUSY_SECS); mine = true; } });
@@ -591,33 +707,50 @@ function jobFinish_(user, p) {
 }
 
 function jfBuild_(user, po, job, p) {
-  var J = jfJob_(po, job), crewName = user.name || user.email;
+  var J = jfJob_(po, job), crewName = user.name || user.email, me = lc_(user.email);
   job = job || J.job;
   var base = { po: po, jobSite: job, customer: J.contact || J.company || job };
   if (J.qb) return Object.assign(base, { already: true, inv: J.qb, reason: 'This job already has invoice #' + J.qb + ' in QuickBooks. Paul will finish it.' });
+  // 0. v157 - a job not on the PO Log has no customer to bill: the name typed on the shift became a QuickBooks customer
+  if (!J.onLog) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: this job is not on the PO Log yet.',
+    reason: 'Job ' + po + ' is not on the PO Log, so there is no customer to bill' + (job ? ' (the shift says "' + job + '")' : '') + '.',
+    question: 'Put ' + po + ' on the PO Log, or fix the job number on the shift, then tap Build it now.' });
   // 1. hours: nobody still on the clock
   var H = jfHours_(po, job);
-  if (H.open.length) return Object.assign(base, { stopped: true, open: H.open.map(function (o) { return o.name; }),
-    reason: H.open.map(function (o) { return o.name; }).join(' and ') + (H.open.length > 1 ? ' are' : ' is') + ' still clocked in on this job. Clock them out at the top of the Job finished screen, then build it.' });
+  if (H.open.length) {
+    var mineOpen = H.open.some(function (o) { return lc_(o.email) === me; }), others = H.open.filter(function (o) { return lc_(o.email) !== me; }).map(function (o) { return o.name; });
+    return Object.assign(base, { stopped: true, open: H.open.map(function (o) { return o.name; }),
+      reason: !others.length ? 'You are still clocked in on this job. Clock out on the Clock screen first, then build it.'      // v157 - your own shift is closed there
+        : mineOpen ? 'You and ' + others.join(' and ') + ' are still clocked in on this job. Clock yourself out on the Clock screen and ' + (others.length > 1 ? 'them' : String(others[0]).split(' ')[0]) + ' at the top of the Job finished screen, then build it.'
+        : others.join(' and ') + (others.length > 1 ? ' are' : ' is') + ' still clocked in on this job. Clock them out at the top of the Job finished screen, then build it.' });
+  }
   if (H.unknown.length) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: a billed rate needs setting first.',
     reason: H.unknown.join(', ') + ' has no billed rate that matches QuickBooks.', question: 'Set a charged rate on Team for ' + H.unknown.join(', ') + ', then tap Build it now.' });
   // 2. parts: the crew's quantities over the office's own list (costs never come from the phone)
   var P = jfParts_(po, job), byK = {};
+  // v157 - a purchase that may be on file twice would be billed twice: Paul answers it in Job details first
+  if (P.dups.length) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: a receipt on this job may be on file twice.',
+    reason: 'A receipt on this job may be on file twice (' + P.dups.slice(0, 2).map(function (d) { return d.keep + ' and ' + d.drop; }).join('; ') + '), so its parts would be billed twice.',
+    question: 'Open Job details, answer whether they are one purchase, then tap Build it now.' });
   P.items.forEach(function (it) { byK[it.k] = it; });
+  var changes = [];                                                 // v157 - what the crew changed, for Paul's note
   if (Array.isArray(p.items)) {
     var sent = {}; p.items.forEach(function (x) { if (x && byK[x.k]) sent[x.k] = Math.max(0, Number(x.qty) || 0); });
-    P.items.forEach(function (it) { if (sent[it.k] != null) it.qty = sent[it.k]; });
+    P.items.forEach(function (it) {
+      if (sent[it.k] == null) return;
+      var was = Number(it.start) || 0, now = sent[it.k];
+      if (Math.abs(now - was) > 1e-6) changes.push(jfChange_(it, was, now));
+      it.qty = now;
+    });
   }
   (p.added || []).forEach(function (a) {
     var sku = String(a && a.sku || '').trim(); if (!sku) return;
     var row = null; try { matRows_().rows.some(function (r) { if (String(r[M_SKU - 1] || '').trim().toUpperCase() === sku.toUpperCase()) { row = r; return true; } return false; }); } catch (e) {}
-    if (!row) {                                                     // not on the price list: never dropped quietly - Paul prices it
-      P.items.push({ k: 'A:' + sku, sku: sku, desc: String(a.name || sku).slice(0, 200), name: String(a.name || sku).slice(0, 200), uom: String(a.uom || '').slice(0, 20),
-                     unit: 0, qty: Math.max(0, Number(a.qty) || 0), from: 'added', sups: [], invs: [] });
-      return;
-    }
-    P.items.push({ k: 'A:' + sku, sku: sku, desc: String(row[M_DESC - 1] || ''), name: String(row[M_DESC - 1] || ''), uom: String(row[M_UNIT - 1] || ''),
-                   unit: Number(row[M_PRICE - 1]) || 0, qty: Math.max(0, Number(a.qty) || 0), from: 'added', sups: [], invs: [] });
+    var it = row ? { k: 'A:' + sku, sku: sku, desc: String(row[M_DESC - 1] || ''), name: String(row[M_DESC - 1] || ''), uom: String(row[M_UNIT - 1] || ''), unit: Number(row[M_PRICE - 1]) || 0 }
+                 : { k: 'A:' + sku, sku: sku, desc: String(a.name || sku).slice(0, 200), name: String(a.name || sku).slice(0, 200), uom: String(a.uom || '').slice(0, 20), unit: 0 };   // not on the price list: never dropped quietly - Paul prices it
+    it.qty = Math.max(0, Number(a.qty) || 0); it.from = 'added'; it.sups = []; it.invs = []; it.start = 0;
+    P.items.push(it);
+    if (it.qty > 0) changes.push('added ' + jfQ_(it.qty) + (it.uom ? ' ' + it.uom : '') + ' ' + jfPlain_(it.name || it.desc));
   });
   var NM = jfInvoiceNames_(P.items), toolsOff = jfToolsOff_(P.items, NM);
   var M = jfMaterials_(P.items, P.permits, NM);
@@ -649,16 +782,24 @@ function jfBuild_(user, po, job, p) {
   var lines = H.lines.map(function (l) { return line(l.item, l.qty, l.rate, l.qty * l.rate, l.desc); });
   if (M.billed.length || P.permits.length) lines.push(line(JF_.ITEM_MAT, 1, M.line, M.line, M.desc));
   var flags = [];
+  // v157 - Paul is told what the crew changed (a quantity raised, a part he had at 0 put back, parts added). His own
+  // changes are his to know; a waiting one he builds carries the crew member's name (jobFinishAnswer_).
+  var changedBy = user.role === 'admin' ? String(p.by || '') : crewName;
+  if (changes.length && changedBy) flags.push('quantities changed by ' + changedBy + ': ' + changes.slice(0, 10).join('; ') + (changes.length > 10 ? '; and ' + (changes.length - 10) + ' more' : ''));
   if (H.pending > 0) flags.push(jfR2_(H.pending) + ' h not approved yet');
   if (N.drifted !== undefined && N.why) flags.push('number ' + N.doc + ' (' + N.why + ')');
   if (C.created) flags.push('new QuickBooks customer ' + C.name);
   if (toolsOff.length) flags.push('not billed: ' + toolsOff.join(', ') + ' (tool' + (toolsOff.length > 1 ? 's' : '') + ') - add it in QuickBooks if the customer pays for it');
   if (M.miscPct > 15) flags.push('Misc. is ' + M.miscPct + '% of the parts cost - check nothing real got swept in');
   if (H.bare) flags.push('journeyman line left without words - choose the wording for both labour lines');
+  var plainN = M.billed.filter(function (it) { return !NM[String(it.name || it.desc || '')]; }).length;   // v157 - the AI did not word them
+  if (plainN) flags.push(plainN + ' part name' + (plainN > 1 ? 's were' : ' was') + ' worded without the AI - check the parts line');
   var cust = jfCustomers_().filter(function (c) { return c.id === C.id; })[0] || {};
   var email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cust.email || '') ? cust.email : (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(J.email) ? J.email : '');
   if (!email) flags.push('no email for the customer - add it before sending');
-  var body = { CustomerRef: { value: C.id }, DocNumber: N.doc, TxnDate: today, Line: lines, GlobalTaxCalculation: 'TaxExcluded',
+  // v157 - payment terms, as on every invoice in the books: the customer's own terms in QuickBooks, else Net 30
+  var term = JF_.TERMS[String(cust.terms || '')] != null ? String(cust.terms) : JF_.TERM_DEFAULT, due = jfAddDays_(today, JF_.TERMS[term]);
+  var body = { CustomerRef: { value: C.id }, DocNumber: N.doc, TxnDate: today, SalesTermRef: { value: term }, DueDate: due, Line: lines, GlobalTaxCalculation: 'TaxExcluded',
     CustomerMemo: { value: ('Job ' + po + (J.address ? ' - ' + J.address : '')).slice(0, 1000) },
     PrivateNote: ('Job ' + po + ' - built on the spot from the timesheet app by ' + crewName + ', ' + today + (flags.length ? ' · ' + flags.join(' · ') : '')).slice(0, 4000) };
   if (email) body.BillEmail = { Address: email };
@@ -672,6 +813,7 @@ function jfBuild_(user, po, job, p) {
   if (String(back.EmailStatus || 'NotSet') !== 'NotSet') checks.push('it reads ' + back.EmailStatus);
   if (Math.abs((total - gst) - sub) > 0.011) checks.push('QuickBooks subtotal ' + jfR2_(total - gst) + ' vs ' + sub);
   if (Math.abs(gst - jfR2_(sub * 0.05)) > 0.05) checks.push('GST ' + gst + ' vs ' + jfR2_(sub * 0.05));
+  if (back.DueDate && String(back.DueDate) !== due) checks.push('due ' + back.DueDate + ', not ' + due);
   // 7. on the record: the PO Log number, the Final drafts row Today reads, the breakdown, QuickBooks' copy
   var note = 'Built on the spot by ' + crewName + (flags.length ? ' · ' + flags.join(' · ') : '') + (checks.length ? ' · CHECK: ' + checks.join('; ') : '');
   var fdRow = null;
@@ -702,6 +844,13 @@ function jfBuild_(user, po, job, p) {
   return res;
 }
 
+/* v157 - one quantity the crew changed, as Paul reads it on Today: "14/2 NMD90 cable 30 -> 300 m (30 m bought)". */
+function jfChange_(it, was, now) {
+  var u = it.uom ? ' ' + it.uom : '', s = jfPlain_(it.name || it.desc) + ' ' + jfQ_(was) + ' \u2192 ' + jfQ_(now) + u;
+  if (now > was && it.paulZero) s += ' (Paul had it at 0)';
+  if (it.from === 'receipt' && Number(it.bought) > 0 && now > Number(it.bought) + 1e-6) s += ' (' + jfQ_(it.bought) + u + ' bought)';
+  return s;
+}
 /* The customer's words for every part going on the invoice (Gemini, else the plain cleanup). */
 function jfInvoiceNames_(items) {
   var names = [];
@@ -732,17 +881,37 @@ function jfPreview_(user, p) {
 /* ---------------- kept between taps ---------------- */
 function jfDoneGet_(po, job) { try { var v = PropertiesService.getScriptProperties().getProperty('jfDone_' + fdKey_(po, job)); var o = v ? JSON.parse(v) : null;
   if (o && Date.now() - new Date(o.at).getTime() > 7 * 86400000) { PropertiesService.getScriptProperties().deleteProperty('jfDone_' + fdKey_(po, job)); return null; } return o; } catch (e) { return null; } }
-function jfDoneSet_(po, job, res) { try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(jfCrew_(res))); } catch (e) {} }
+function jfDoneSet_(po, job, res) { try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(Object.assign(jfCrew_(res), { qbId: String(res.qbId || ''), builtTotal: res.total }))); } catch (e) {} }
+/* v157 - the built invoice as QuickBooks has it NOW: Paul may have changed it during his check, the customer may have
+ * paid. The crew show the customer this total. Gone from QuickBooks -> forgotten here (the PO Log keeps its number, so
+ * the job reads "already invoiced"); QuickBooks not answering -> as it was kept. */
+function jfLive_(po, job, done) {
+  if (!done || !done.built || !done.qbId) return done;
+  var inv = null;
+  try { inv = (qboQuery_("select * from Invoice where Id = '" + String(done.qbId).replace(/\D/g, '') + "'").Invoice || [])[0] || null; }
+  catch (e) { return done; }
+  if (!inv) { try { PropertiesService.getScriptProperties().deleteProperty('jfDone_' + fdKey_(po, job)); } catch (e) {} return null; }
+  var total = jfR2_(inv.TotalAmt), bal = inv.Balance == null ? total : jfR2_(inv.Balance), built = done.builtTotal != null ? Number(done.builtTotal) : Number(done.total);
+  var o = Object.assign({}, done, { inv: String(inv.DocNumber || done.inv), total: total, balance: bal, paid: total > 0 && bal <= 0.005,
+    voided: !(total > 0) && /void/i.test(String(inv.PrivateNote || '')), changed: Math.abs(total - built) > 0.005, builtTotal: built });
+  try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(o)); } catch (e) {}
+  return o;
+}
 function jfWaitGet_(po, job) { try { var v = PropertiesService.getScriptProperties().getProperty(jfKey_(po, job)); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
 function jfWaitDrop_(po, job) { try { PropertiesService.getScriptProperties().deleteProperty(jfKey_(po, job)); } catch (e) {} }
 function jfWaitSet_(po, job, user, p, res) {
   try {
-    var o = { at: new Date().toISOString(), po: po, jobSite: job || res.jobSite, by: user.name || user.email, byEmail: user.email,
+    var o = { at: new Date().toISOString(), po: po, jobSite: job || res.jobSite, by: (user.role === 'admin' && p.by) ? String(p.by) : (user.name || user.email), byEmail: user.email,
       items: (p.items || []).slice(0, 300), added: (p.added || []).slice(0, 100), reason: res.reason, question: res.question || '', choices: res.choices || [],
       crewReason: 'Paul will finish this invoice.' };
-    PropertiesService.getScriptProperties().setProperty(jfKey_(po, job), JSON.stringify(o).slice(0, 8500));
+    var s = JSON.stringify(o);
+    // v157 - a property holds about 9 KB: a record cut short could not be read back, and the job never showed on Today
+    if (s.length > 7500) { o.items = []; o.added = []; o.cut = true; o.reason = String(o.reason || '') + ' (The crew\'s part quantities were too many to keep: check the parts before you build it.)'; s = JSON.stringify(o); }
+    if (s.length > 7500) { o.reason = String(o.reason || '').slice(0, 1500); o.question = String(o.question || '').slice(0, 600); o.choices = (o.choices || []).slice(0, 4); s = JSON.stringify(o); }
+    PropertiesService.getScriptProperties().setProperty(jfKey_(po, job), s);
   } catch (e) {}
 }
+
 /* For Today: the on-the-spot invoices waiting for Paul (a customer to pick, a rate or a price to set). */
 function jfWaiting_() {
   var props = PropertiesService.getScriptProperties().getProperties(), out = [];
@@ -761,7 +930,7 @@ function jobFinishAnswer_(user, p) {
   var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim(), w = jfWaitGet_(po, job);
   if (p.drop) { jfWaitDrop_(po, job); log_(user, 'jobFinishDrop', job, po, 'left for Paul to invoice himself'); try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {} return { dropped: true }; }
   if (!w) throw new Error('Nothing is waiting for this job.');
-  return jobFinish_(user, { po: po, jobSite: job || w.jobSite, items: w.items, added: w.added, customerId: p.customerId || '', reqId: 'ans' + Utilities.getUuid().slice(0, 8) });
+  return jobFinish_(user, { po: po, jobSite: job || w.jobSite, items: w.items, added: w.added, customerId: p.customerId || '', by: w.by || '', reqId: 'ans' + Utilities.getUuid().slice(0, 8) });
 }
 /* action "jfSettings" (admins): read, or set, the switch and the pay details the crew show. */
 function jfSettings_(user, p) {

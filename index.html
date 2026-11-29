@@ -532,6 +532,7 @@
   .jfedit input{margin:4px 0; min-width:0}
   .jfout{margin:6px 0 10px; border-color:var(--warn); background:#fffaf0}
   .jfoutrow{display:flex; align-items:center; gap:10px; padding:8px 0; border-top:1px solid var(--line)}
+  .jfpaid{display:inline-block; margin-top:8px; padding:4px 12px; border-radius:999px; background:#dcfce7; color:#15803d; font-weight:800}
 </style>
 </head>
 <body>
@@ -3861,7 +3862,7 @@ function openTodayBill(k){
     <p>Last on site <b>${esc(tdDay(it.last))}</b> · <b>${Number(it.hours).toFixed(2)} h</b> approved${it.pending?` and ${Number(it.pending).toFixed(2)} h waiting for approval`:''}.</p>
     <p class="small muted">${it.calOk?'Nothing is booked for it in the next 60 days.':"The calendar couldn't be checked, so a visit may still be booked."} If the job isn't finished, put it aside and it comes back in two weeks.</p>
     <button style="width:100%;margin-top:6px" onclick="openInvoiceList('${pk}')">🧾 Build initial draft</button>
-    ${spotOn_()?`<button class="jfbtn" style="width:100%;margin-top:6px" onclick="jfOpenK_('${pk}')">🏁 Invoice on the spot — built in seconds</button>`:''}
+    ${spotOn_() && jfPoOk_(it.po)?`<button class="jfbtn" style="width:100%;margin-top:6px" onclick="jfOpenK_('${pk}')">🏁 Invoice on the spot — built in seconds</button>`:''}
     <button class="secondary" style="width:100%;margin-top:6px" data-fd="${esc(fdKey(it.po,it.name))}" onclick="openInvoiceList('${pk}',true)">✅ Build final draft now — skip the initial</button>
     <p class="small muted" data-fdnote="${esc(fdKey(it.po,it.name))}" style="margin:6px 0 0"></p>
     <button class="secondary" style="width:100%;margin-top:6px" onclick="openJobAll('${pk}')">📋 Job details</button>
@@ -4326,7 +4327,7 @@ async function openJobAll(pk){
     </div>`;
   sheet(`<h2>${title}</h2>
     <p class="small muted" style="margin-top:-4px">${ref.po?('PO '+esc(ref.po)):''}</p>
-    ${spotOn_()?`<button class="jfbtn" style="width:100%;margin:2px 0 6px" onclick="jfOpenK_('${pk}')">🏁 Invoice on the spot</button>`:''}
+    ${spotOn_() && jfPoOk_(ref.po)?`<button class="jfbtn" style="width:100%;margin:2px 0 6px" onclick="jfOpenK_('${pk}')">🏁 Invoice on the spot</button>`:''}
     ${sec('jdDays','📆','Day by day')}
     ${sec('jdMatch','🔁','Receipts vs clock-out')}
     ${sec('jdMats','📦','Supplier\'s receipts')}
@@ -11565,15 +11566,19 @@ async function qboDisconnect(btn){
    card page and Text it. Hours not approved yet are billed and flagged to Paul; no truck charge is ever added. A
    customer to pick, a rate or a price missing, or QuickBooks saying no goes to Paul on Today, where one tap builds it.
    The office never sends an invoice, and the crew never see a cost or the markup. Off until Paul switches it on
-   (Admin › Claude › QuickBooks). Paul also has it on Job details and Ready to bill?. */
+   (Admin › Claude › QuickBooks). Paul also has it on Job details and Ready to bill?.
+   v190 (Paul's audit, 29 Nov; office v157): only on a shift with a job number; the shift you just clocked out shows in
+   the hours check at once; the invoice's total (and whether it is paid) is read from QuickBooks each time it opens;
+   when it is going to wait for Paul (not on the PO Log, a receipt maybe on file twice) the button says "Send it to Paul". */
 function spotOn_(){ return !!(S.config && S.config.spot); }
+function jfPoOk_(po){ return /^[A-Za-z]+\d{5,}$/.test(String(po||'').replace(/[^A-Za-z0-9]/g,'')); }   // v190 - a customer's job has a job number
 let jf=null;
 function jfNum_(n){ return String(Math.round((Number(n)||0)*1000)/1000); }
 function jfTier_(c){ return c<1000?43:c<5000?36:c<10000?30:20; }   // the office's MONEY_.TIERS, for Paul's running figure only
 function jfDoneMap_(){ try{ return JSON.parse(localStorage.getItem('jfDone')||'{}')||{}; }catch(e){ return {}; } }
 function jfDoneKey_(po, site){ return String(po||'').toUpperCase()+'|'+lc(site); }
 function jfDoneKeep_(po, site, r){
-  try{ const m=jfDoneMap_(); m[jfDoneKey_(po,site)]={ inv:r.inv, total:r.total, at:r.at||new Date().toISOString() };
+  try{ const m=jfDoneMap_(); m[jfDoneKey_(po,site)]={ inv:r.inv, total:r.total, paid:!!r.paid, at:r.at||new Date().toISOString() };
     const ks=Object.keys(m); if(ks.length>30) ks.sort((a,b)=>String(m[a].at)<String(m[b].at)?-1:1).slice(0,ks.length-30).forEach(k=>delete m[k]);
     localStorage.setItem('jfDone', JSON.stringify(m)); }catch(e){}
 }
@@ -11581,17 +11586,17 @@ function jfDoneLocal_(po, site){ const v=jfDoneMap_()[jfDoneKey_(po,site)]; retu
 
 /* the Clock screen: on a customer's job, and the last customer job of the past two days once clocked out */
 function jfClockBtn_(){
-  const oe=S.openEntry; if(!spotOn_() || !oe || !oe['Customer/Job Site']) return '';
+  const oe=S.openEntry; if(!spotOn_() || !oe || !oe['Customer/Job Site'] || !jfPoOk_(oe['PO#'])) return '';   // v190 - "Shop", "New one": no job number, not a customer's job
   return `<button class="jfbtn" style="width:100%;margin-top:10px" onclick="openJobFinished()" ${punchBusy()?'disabled':''}>🏁 Job finished — invoice it</button>`;
 }
 function jfLastCard_(){
   if(!spotOn_() || S.openEntry) return '';
   const e=(S.entries||[]).find(x=>x && x.ClockOut && x.Status!=='rejected' && x.Status!=='deleted');
-  if(!e || !e['Customer/Job Site'] || Date.now()-new Date(e.ClockOut).getTime() > 2*86400000) return '';
+  if(!e || !e['Customer/Job Site'] || !jfPoOk_(e['PO#']) || Date.now()-new Date(e.ClockOut).getTime() > 2*86400000) return '';
   const site=e['Customer/Job Site'], po=e['PO#']||'', k=reg({po, jobSite:site}), d=jfDoneLocal_(po, site);
   return `<div class="card" style="margin-top:10px">
       <div class="small muted" style="font-weight:700">Last job · ${esc(site)}${po?' · '+esc(po):''}</div>
-      <button class="jfbtn" style="width:100%;margin-top:8px" onclick="jfOpenK_('${k}')">${d?`🧾 Invoice #${esc(d.inv)} · ${fd$(d.total)} — show the customer`:'🏁 Job finished — invoice it'}</button>
+      <button class="jfbtn" style="width:100%;margin-top:8px" onclick="jfOpenK_('${k}')">${d?(d.paid?`🧾 Invoice #${esc(d.inv)} · ${fd$(d.total)} · ✅ Paid`:`🧾 Invoice #${esc(d.inv)} · ${fd$(d.total)} — show the customer`):'🏁 Job finished — invoice it'}</button>
     </div>`;
 }
 function openJobFinished(){
@@ -11635,9 +11640,29 @@ async function jfClockLanded_(c, r, matP){
   if (!matP && pre && pre.po===j.po && lc(pre.site)===lc(j.jobSite) && Date.now()-pre.at < 15*60000){
     j.note='Getting the parts for this job…'; jfPaint_();
     const L=await pre.p; if (jf!==j) return;
-    if (L && L.items){ const me=lc(S.me&&S.me.email); L.open=(L.open||[]).filter(o=>lc(o.email)!==me); jfTake_(j, L); jfPaint_(); return; }
+    if (L && L.items){ const me=lc(S.me&&S.me.email); L.open=(L.open||[]).filter(o=>lc(o.email)!==me);
+      jfMineIn_(L, c, r); jfTake_(j, L); jfPaint_(); jfHoursRefresh_(true); return; }   // v190 - your shift shows at once; the office's read follows
   }
   jfLoad_();
+}
+/* v190 - THE SHIFT YOU JUST CLOCKED OUT, IN THE HOURS CHECK AT ONCE (the audit: the list was read while you were still
+   on the clock, so "1. Check the hours" said "No hours on this job yet"). Your shift goes in as this phone has it; the
+   office's own read replaces it a few seconds later (jfHoursRefresh_), and the invoice always uses the office's. */
+function jfMineIn_(L, c, r){
+  const H=L&&L.hours, me=lc(S.me&&S.me.email); if(!H || !Array.isArray(H.people) || !me || !c) return;
+  const id=String(c.entryId||'');
+  let p=H.people.find(x=>lc(x.email)===me);
+  if(p && (p.shifts||[]).some(s=>String(s.id)===id)) return;
+  const brk=(Number(c.breakMin)||0)/60, gross=Math.max(0,(new Date(c.outAt)-new Date(c.inAt))/3600000);
+  const hrs=r && r.hours!=null ? Number(r.hours) : Math.max(0, Math.round((gross-brk)*100)/100);
+  const loc=(S.entries||[]).find(e=>e && String(e.EntryID)===id), st=(r&&r.status)||(loc&&loc.Status)||'approved', pend=st==='pending';
+  if(!p){ p={ name:(S.me&&S.me.name)||me, email:me, me:true, role:H.myRole||'', raw:0, billed:0, pending:0, shifts:[] }; H.people.push(p); }
+  p.shifts=(p.shifts||[]).concat([{ id, date:localDateStr(new Date(c.inAt)), in:c.inAt, out:c.outAt, hours:hrs, status:pend?'pending':'approved', breakHrs:brk,
+    notes:c.notes||'', company:c.company||'', jobSite:c.jobSite||'', po:c.poNumber||'' }]);
+  p.raw=Math.round(((Number(p.raw)||0)+hrs)*100)/100; if(pend) p.pending=Math.round(((Number(p.pending)||0)+hrs)*100)/100;
+  p.billed=Math.floor(p.raw*2+0.5+1e-9)/2;                      // the office's half hour (.25 and .75 go up)
+  const sum=role=>H.people.filter(x=>x.role===role).reduce((a,x)=>a+(Number(x.billed)||0),0);
+  H.lines=[['journeyman',sum('journeyman')],['apprentice',sum('apprentice')]].filter(x=>x[1]>0).map(x=>({ role:x[0], qty:x[1] }));
 }
 function jfClockFailed_(){ if(jf && jf.stage==='clock') jf=null; }
 function jfOpenK_(k){ const ref=dereg(k); if(ref) jfOpen_(ref.po||'', ref.jobSite||''); }
@@ -11806,12 +11831,13 @@ function jfHoursFix_(pi, si){
 }
 /* back from Edit entry: the screen as it was left (the quantities kept), the hours read again once saved */
 function jfReopen_(){ if(!jf) return; navSelf(()=>jfReopen_()); jfPaint_(); }
-async function jfHoursRefresh_(){
+async function jfHoursRefresh_(quiet){
   const j=jf; if(!j||!j.list) return;
-  j.hoursBusy=true; const box=document.getElementById('jfHours'); if(box) box.innerHTML=jfHoursHtml_(j);
-  try{ const L=await apiBg('jobFinishList',{ po:j.po, jobSite:j.jobSite }); if(jf!==j) return; if(L){ j.list.hours=L.hours; j.list.open=L.open; } }catch(e){}
+  if(!quiet){ j.hoursBusy=true; const box=document.getElementById('jfHours'); if(box) box.innerHTML=jfHoursHtml_(j); }   // v190 - quiet: the hours stay on screen
+  try{ const L=await apiBg('jobFinishList',{ po:j.po, jobSite:j.jobSite }); if(jf!==j) return;
+    if(L && L.hours && !(quiet && j.editing)){ j.list.hours=L.hours; j.list.open=L.open; } }catch(e){}
   if(jf!==j) return; j.hoursBusy=false;
-  const b2=document.getElementById('jfHours'); if(b2) b2.innerHTML=jfHoursHtml_(j);
+  const b2=document.getElementById('jfHours'); if(b2 && !(quiet && j.editing)) b2.innerHTML=jfHoursHtml_(j);
 }
 function jfPaint_(){
   const j=jf; if(!j) return;
@@ -11827,18 +11853,24 @@ function jfPaint_(){
   else if(j.stage==='error') body=`<p style="color:var(--bad)">${esc(j.err||'Something went wrong.')}</p><button style="width:100%" onclick="jfLoad_()">Try again</button>
       <button class="secondary" style="width:100%;margin-top:8px" onclick="closeSheet()">Close</button>`;
   else if(j.stage==='parts') body=jfPartsHtml_(j);
-  else if(j.stage==='build') body=wait('Building the invoice in QuickBooks…', 'About half a minute. Keep this screen open.');
+  else if(j.stage==='build') body=(!(S.me && S.me.role==='admin') && j.list && (j.list.noLog || j.list.dupWarn))
+    ? wait('Sending it to Paul…', 'A few seconds. Keep this screen open.')   // v190 - it waits for Paul, nothing is built
+    : wait('Building the invoice in QuickBooks…', 'About half a minute. Keep this screen open.');
   else if(j.stage==='result') body=jfResultHtml_(j);
   sheet(head+body);
   keepSheet_();
   if(j.stage==='parts') jfSum_();
 }
 function jfPartsHtml_(j){
-  const L=j.list||{}, money=canSeePrices(), me=lc(S.me&&S.me.email);
+  const L=j.list||{}, money=canSeePrices(), me=lc(S.me&&S.me.email), admin=!!(S.me && S.me.role==='admin');
   const mine=(L.open||[]).some(o=>lc(o.email)===me), others=(L.open||[]).filter(o=>lc(o.email)!==me);
   const rows=j.items.map((it,i)=>jfRowHtml_(it, i, money?j.costs[it.k]:null)).join('');
+  const toPaul=!admin && !!(L.noLog || L.dupWarn);   // v190 - it waits for Paul: the button says so, and there is no total to show yet
   return `${L.waiting?jfWaitHtml_(j):''}
     ${mine?`<div class="banner ot" style="margin:6px 0">⏱ You're still clocked in on this job. Clock out first.</div>`:''}
+    ${L.noLog?`<div class="banner sync" style="margin:6px 0">📋 Job ${esc(j.po)} isn't on the PO Log yet, ${admin?'so there is no customer to bill. Put it on the PO Log first, or the invoice waits for it.':'so Paul finishes this invoice. Check the hours and parts — he gets them as you leave them.'}</div>`:''}
+    ${L.noPo?`<div class="banner sync" style="margin:6px 0">📋 This shift has no job number, so it can't be invoiced on the spot.</div>`:''}
+    ${L.dupWarn?`<div class="banner sync" style="margin:6px 0">🧾 A receipt on this job may be on file twice${(S.me && S.me.role==='admin')?'. Answer it in Job details first, or the invoice waits for it.':', so Paul checks it before the invoice is built. Check the hours and parts as usual.'}</div>`:''}
     ${jfCrewOutHtml_(j, others)}
     ${j.partsLate?`<div class="banner offline" style="margin:6px 0">📶 The parts you logged are still on their way to the office. If one is missing below, add it.</div>`:''}
     <h3 style="margin:8px 0 2px">1. Check the hours</h3>
@@ -11851,9 +11883,10 @@ function jfPartsHtml_(j){
     <div id="jfAddBox" class="${j.adding?'':'hidden'}"><input id="jfAddQ" placeholder="Search the price list…" autocomplete="off" oninput="jfAddSearch_(this.value)"><div id="jfAddRes"></div></div>
     <button class="secondary ${j.adding?'hidden':''}" id="jfAddBtn" style="width:100%;margin-top:6px" onclick="jfAddOpen_()">➕ Add a part</button>
     <div id="jfSum" class="small muted" style="margin-top:8px"></div>
-    <p class="small muted" style="margin:10px 0 6px">Hours and parts right? Build it. Nothing is sent to the customer — you show them the total.</p>
-    <button id="jfGo" class="jfgo" style="width:100%" onclick="jfBuildGo_()">🧾 Build the invoice</button>
-    <button class="ghost" style="width:100%;margin-top:4px" onclick="closeSheet()">Not now</button>`;
+    ${L.noPo?`<p class="small muted" style="margin:10px 0 6px">Paul invoices this one from the office.</p>
+    <button class="secondary" style="width:100%;margin-top:4px" onclick="closeSheet()">Close</button>`:`<p class="small muted" style="margin:10px 0 6px">${toPaul?'Hours and parts right? Send them to Paul. He builds this invoice, so there is no total to show the customer yet.':'Hours and parts right? Build it. Nothing is sent to the customer — you show them the total.'}</p>
+    <button id="jfGo" class="jfgo" style="width:100%" onclick="jfBuildGo_()">${toPaul?'📨 Send it to Paul':'🧾 Build the invoice'}</button>
+    <button class="ghost" style="width:100%;margin-top:4px" onclick="closeSheet()">Not now</button>`}`;
 }
 function jfQtyBox_(id, v, fn, fnIn, i, uom){
   return `<div class="row" style="flex:none;gap:4px;align-items:center">
@@ -11958,12 +11991,13 @@ function jfResultHtml_(j){
   if(r.stopped) return box('🕓', r.forPaul?'Paul will finish this invoice':'Not built', r.reason, close);
   return box('🕓','Not built', r.reason||'', close);
 }
+function jfOwing_(r){ const t=Number(r.total)||0, b=Number(r.balance); return (r.balance!=null && isFinite(b) && b>=0 && b<t-0.005) ? b : t; }   // v190 - part paid: what is left
 function jfPayText_(r){
   const nm=String(r.customer||'').trim(), w=nm.split(/\s+/);
   const first=(w.length===2 && !/\b(ltd|inc|co|corp|church|farms?|holdings|services|contracting|foods|company|group|homes|construction|electric|energy|ranch|enterprises|north)\b/i.test(nm)) ? w[0] : '';
   const pay=r.pay||{};
   return `Hi${first?' '+first:''}, thank you for choosing PRO Electrical Services.\n`+
-    `Invoice #${r.inv}: ${fd$(r.total)} (GST included).\n`+
+    `Invoice #${r.inv}: ${fd$(jfOwing_(r))}${jfOwing_(r)<(Number(r.total)||0)-0.005?' still owing':''} (GST included).\n`+
     `Pay by e-transfer to ${pay.etransfer||''}`+(pay.card?`, or by card here: ${pay.card} (enter invoice ${r.inv} and the amount)`:'')+`.\nThank you!`;
 }
 function jfCopyText_(t, ok){ try{ navigator.clipboard.writeText(t).then(()=>toast(ok||'Copied.'),()=>toast(t,9000)); }catch(e){ toast(t,9000); } }
@@ -11972,22 +12006,28 @@ function jfCard_(){ const r=jf&&jf.res, u=r&&r.pay&&r.pay.card; if(u) window.ope
 function jfSms_(){ const r=jf&&jf.res; if(!r) return; const ph=String(r.phone||'').replace(/[^\d+]/g,''); if(!ph) return;
   location.href='sms:'+ph+'?&body='+encodeURIComponent(jfPayText_(r)); }
 function jfBuiltHtml_(r, admin){
-  const pay=r.pay||{}, ph=String(r.phone||'').replace(/[^\d+]/g,'');
+  const pay=r.pay||{}, ph=String(r.phone||'').replace(/[^\d+]/g,''), owe=jfOwing_(r), part=owe<(Number(r.total)||0)-0.005;
+  // v190 - voided in QuickBooks: no total to show, no payment to take
+  if(r.voided) return `<div class="center" style="margin:8px 0 4px"><div style="font-size:2.4rem">🧾</div><h3 style="margin:6px 0">Invoice #${esc(r.inv)} was cancelled</h3></div>
+    <p>It was voided in QuickBooks. Ask Paul before you take any payment.</p>
+    <button style="width:100%;margin-top:8px" onclick="closeSheet()">OK</button>`;
   return `<div class="jfinv">
       <div class="small" style="font-weight:800;letter-spacing:.06em;opacity:.85">INVOICE #${esc(r.inv)}</div>
       <div class="jftotal">${fd$(r.total)}</div>
       <div class="small" style="opacity:.9">GST included${r.customer?' · '+esc(r.customer):''}</div>
+      ${r.paid?`<div class="jfpaid">✅ Paid</div>`:part?`<div class="small" style="margin-top:6px;font-weight:800">Still owing ${fd$(owe)}</div>`:''}
     </div>
-    <div class="card" style="margin:10px 0;padding:12px 14px">
+    ${r.changed?`<p class="small muted" style="margin:6px 0 0">The office changed this invoice after it was built. This is the total now.</p>`:''}
+    ${r.paid?'':`<div class="card" style="margin:10px 0;padding:12px 14px">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">WAYS TO PAY</div>
       <div class="jfpay"><div class="grow" style="min-width:0"><div class="small muted">E-transfer to</div><b style="overflow-wrap:anywhere">${esc(pay.etransfer||'')}</b></div>
         <button class="secondary" style="flex:none;padding:8px 14px" onclick="jfCopy_('et')">Copy</button></div>
-      ${pay.card?`<div class="jfpay"><div class="grow" style="min-width:0"><div class="small muted">Card</div><b>Pay online by card</b><div class="small muted">They enter invoice ${esc(r.inv)} and ${fd$(r.total)}</div></div>
+      ${pay.card?`<div class="jfpay"><div class="grow" style="min-width:0"><div class="small muted">Card</div><b>Pay online by card</b><div class="small muted">They enter invoice ${esc(r.inv)} and ${fd$(owe)}</div></div>
         <button class="secondary" style="flex:none;padding:8px 14px" onclick="jfCard_()">Open</button></div>`:''}
     </div>
     ${ph?`<button class="jfgo" style="width:100%" onclick="jfSms_()">📱 Text the pay details to ${esc(r.phone)}</button>`:`<p class="small muted" style="margin:4px 0">No phone number on the job — copy the pay details and send them your way.</p>`}
-    <button class="secondary" style="width:100%;margin-top:8px" onclick="jfCopy_('all')">📋 Copy the pay details</button>
-    ${admin?jfAdminHtml_(r):''}
+    <button class="secondary" style="width:100%;margin-top:8px" onclick="jfCopy_('all')">📋 Copy the pay details</button>`}
+    ${admin?(r.sub!=null?jfAdminHtml_(r):(r.qbId?`<button class="secondary" style="width:100%;margin-top:8px" onclick="window.open('https://qbo.intuit.com/app/invoice?txnId=${encodeURIComponent(r.qbId)}','_blank')">Open it in QuickBooks</button>`:'')):''}
     <button class="ghost" style="width:100%;margin-top:6px" onclick="closeSheet()">Done</button>`;
 }
 function jfAdminHtml_(r){
