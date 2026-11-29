@@ -136,6 +136,121 @@ function jfPlain_(s) {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
 }
 
+/* ---------------- the customer's words for a part ----------------
+ * Paul's naming rules (quickbook-invoice-building, references/item-naming.md): what it is, with its rating and
+ * size in front; no maker or product line, no catalogue or part number, no colour or finish, no packaging or
+ * purchase length, no box depth, nothing in brackets, no counts. Gemini writes the words when it can (jfAiNames_);
+ * this is the plain cleanup it falls back on. */
+var JF_BRANDS_ = /\b(abb|square[ -]?d|schneider(?: electric)?|leviton|royal|klein(?: tools)?|iberville|phoenix contact|cobra|milwaukee|eaton|cutler[- ]?hammer|hammond|ideal|sylvania|syl|lithonia(?: lighting)?|lth|rab|stanpro|greenlee|microlectric|hubbell|ecco|rotom|temflex|3m|wago|ilc|lutron|white-rodgers|edwards|imperial|intermatic|kidde|maxim(?: lighting)?|tenso|easyheat|reliahome|honeywell|brady|irwin|thomas (?:&|and) betts|t&b|eecol|siemens|bryant|pass (?:&|and) seymour|legrand|carlon|ipex|cantex|arlington|erico|ilsco|burndy|panduit|southwire|nexans|noma|liteline|westinghouse|mersen|bussmann|littelfuse|broan|nutone|panasonic|brk|first alert|wiska|raco|steel city|crouse[- ]hinds|appleton|killark|taymac|red dot|kindorf|unistrut|b-line|woodhead|philips|satco|feit|maxlite|cree|lumark|gardner bender|dewalt|hilti|tapcon|dottie|bridgeport|heyco|nsi|dimplex|stelpro|ouellet|generac|caseta|thql|cqo|qo|pon|homeline|cpx|nait|twister|clearglide|flatfit|wirewaffle|jet lube)\b/gi;
+var JF_COLOURS_ = /\b((?:light |dark )?(?:white|black|ivory|almond|grey|gray|brown|bronze|red|blue|green|yellow|orange|clear|silver|nickel|chrome|beige|tan)(?:[\/-](?:white|black|ivory|almond|grey|gray|brown|bronze|red|blue|green|yellow|orange|clear|silver))*|wh|wht|blk|iv|gry|brz|alm)\b/gi;
+var JF_ABBR_ = { brkr: 'breaker', bkr: 'breaker', rec: 'receptacle', recept: 'receptacle', recpt: 'receptacle', sw: 'switch', tog: 'toggle', wp: 'weatherproof',
+  tr: 'tamper-resistant', st: 'self-test', conn: 'connector', junc: 'junction', inslated: 'insulated', insul: 'insulated', sgl: 'single', expan: 'expansion',
+  galv: 'galvanized', fluor: 'fluorescent', lampholder: 'lampholder', recep: 'receptacle', cov: 'cover', cvr: 'cover', bx: 'box', ext: 'extension', adj: 'adjustable' };
+var JF_ACRO_ = /^(gfci|afci|gfi|led|emt|pvc|teck|teck90|nmd90|nmwu|acwu|acwu90|rwu90|rw90|t90|ac90|tk|usb|csa|ul|nema|ic|co|cri|cct|al|cu|lb|ll|lr|xlpe|soow|sjoow|ft4|ft6|ac|dc|mc|ho|bx|tv|cat5e|cat6|mr16|gu10|br30|br40|a19|e26|pl|hid|hps|ip65|ip66|ip67|3r|4x|uv|ptz|cpvc|din|pex|fip|mip|npt|nc|no|cfm)$/i;
+function jfRatingTok_(t) {
+  return /^\d+(\.\d+)?(a|v|w|k|kw|va|kva|hp|lm|cfm|hz|mfd|uf|awg|mcm|kcmil|mm|cm|m|ft|in|ah|vac|vdc)$/i.test(t) || /^\d+(\/\d+)+(a|v|vac)?$/i.test(t) && !/^\d{4,}/.test(t)
+    || /^\d+(\.\d+)?-\d+(\.\d+)?(v|a|w|vac)$/i.test(t) || /^\d+a\/\d+v$/i.test(t) || /^#\d+(\/\d+)?$/.test(t) || /^\d+[pgc]$/i.test(t)
+    || /^\d+-(pole|gang|wire|way|jaw|space|spaces|circuit|conductor|phase)$/i.test(t) || /^(single|double|two|three)-(pole|gang|phase)$/i.test(t)
+    || /^\d+(-\d+\/\d+)?"$/.test(t) || /^\d+\/\d+"$/.test(t) || /^\d+([-\/.]\d+)*['"]?x\d+([-\/.]\d+)*['"]?(x\d+([-\/.]\d+)*['"]?)?$/i.test(t)
+    || /^\d+c-\d+(\/\d+)?$/i.test(t);
+}
+function jfCustName_(s) {
+  var raw = String(s || '');
+  s = raw.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')                                          // brackets: nicknames, packaging, codes
+    .replace(/\b\d+(\.\d+)?\s*k\s?a?ic\b/gi, ' ')                                         // interrupting rating
+    .replace(/\b(c\/w|w\/o?)\b.*$/i, ' ').replace(/\bw\/(?=\S)/i, ' ')                    // "c/w ..." and "w/ ..." details
+    .replace(/\bper (m|ft|foot|metre|meter|each|ea|roll|box|bag)\b/gi, ' ')
+    .replace(/\b\d+\s*(pcs?|pieces?)(\s*\/\s*(bag|box|pack))?\b/gi, ' ').replace(/\b\d+\s*\/\s*(box|bx|bag|pk|pack|ctn|case|roll)\b/gi, ' ')
+    .replace(/\b(box|bag|pack|pkg|case|roll) of \d+\b/gi, ' ').replace(/\b\d+\s*-?\s*pack\b/gi, ' ')
+    .replace(/\bnon[- ]?tamper[- ]?resistant\b|\bnon[- ]tr\b/gi, ' ')                       // the feature it does NOT have
+    .replace(/\b\d+(-\d+\/\d+)?"?\s*deep\b/gi, ' ')                                        // box depth
+    .replace(JF_BRANDS_, ' ').replace(JF_COLOURS_, ' ');
+  var parts = s.split(/\s*[,;]\s*/), head = parts.shift(), tail = [];
+  parts.forEach(function (p) { p.split(/\s+/).forEach(function (t) { if (jfRatingTok_(t)) tail.push(t); }); });   // after a comma only ratings and sizes survive
+  var toks = (head + ' ' + tail.join(' ')).split(/\s+/).filter(Boolean).map(function (t) {
+    var bare = t.replace(/[.:]+$/, '');
+    if (/^\d{4,}([\/-]\d+)*$/.test(bare) || /^\d+(-\d+){2,}$/.test(bare)) return '';                       // part numbers
+    if (/[a-z]/i.test(bare) && /\d/.test(bare) && bare.length >= 4 && !jfRatingTok_(bare) && !JF_ACRO_.test(bare)
+        && !/^\d+-[a-z]+(-[a-z]+)*$/i.test(bare)) return '';                                // catalogue codes (THQL1115, BC52171-K), not 3-way or 12-inch
+    var ab = JF_ABBR_[bare.toLowerCase()]; if (ab && bare.toUpperCase() === bare) return ab;
+    if (JF_ACRO_.test(bare) || jfRatingTok_(bare)) return bare.length <= 6 && /^[a-z]+$/i.test(bare) ? bare.toUpperCase() : bare;
+    if (/^[A-Z][A-Z\-]{2,}$/.test(bare) || /^[A-Z][a-z]+(-[A-Za-z]+)*$/.test(bare)) return bare.toLowerCase();   // supplier shouting, Title Case
+    return bare;
+  }).filter(Boolean);
+  // ratings and sizes at the end go in front: "plug-in breaker 20A" -> "20A plug-in breaker"
+  var lead = []; while (toks.length > 1 && jfRatingTok_(toks[toks.length - 1]) && !/^x$/i.test(toks[toks.length - 2] || '')) lead.unshift(toks.pop());
+  toks = lead.concat(toks);
+  var out = toks.join(' ').replace(/\s+-\s+|\s*&\s*$/g, ' ').replace(/^[\s\-&,.]+|[\s\-&,.]+$/g, '').replace(/\s+/g, ' ').trim();
+  if (!/[a-z]{3}/i.test(out)) out = jfPlain_(raw.replace(/\([^)]*\)/g, ' ').replace(JF_BRANDS_, ' ')).replace(/,/g, ' ').replace(/\s+/g, ' ').trim();   // nothing left that says what it is
+  return out;
+}
+
+/* Gemini writes the customer's words for each part and sorts out the bulk consumables (Misc.) and the tools
+ * the electrician keeps (never billed on the spot). Kept 6 hours per name. A number that was not in the part's
+ * name, or words sharing nothing with it, and that part gets the plain cleanup instead (jfCustName_). */
+var JF_NAME_PROMPT_ = [
+  'You write the parts line of an electrician\'s invoice for the customer (a homeowner or a business owner).',
+  'For EACH numbered input line, return its plain-English name ("n") and its kind ("k").',
+  'Rules for "n":',
+  '- Say what it is, with the electrical rating and trade size in front: "15A single-pole breaker", "20A tamper-resistant self-test GFCI receptacle", "3/4\\" PVC conduit elbow", "14/2 copper wire", "6\\" LED wafer pot light", "4\\" square box", "metal device box".',
+  '- Leave out: brand, maker and product-line names; catalogue, SKU and part numbers; colours and finishes; packaging (25/box, per m, bag of 100, 12 pack); box depth; purchase lengths and coil sizes; supplier abbreviations; anything in brackets.',
+  '- Keep: ratings (amps, volts, watts, poles), trade sizes, capacity, and features that cost more (tamper-resistant, weatherproof, in-use, self-test, explosion-proof, dimmable, liquid-tight).',
+  '- Write out shorthand: BRKR = breaker, REC/RECEPT = receptacle, SW = switch, TOG = toggle, TR = tamper-resistant, WP = weatherproof, 1P/2P = single-pole/two-pole, 1G/2G = 1-gang/2-gang, JUNC BX = junction box.',
+  '- Lower case except acronyms and ratings (GFCI, AFCI, LED, EMT, PVC, TECK, 20A, 125V). One item, singular. No commas, no counts, no prices.',
+  '- Never add a word or a number that is not in the input. If you cannot tell what it is, give the input words without the brand, the codes and the colour.',
+  'Rules for "k":',
+  '- "misc": only bulk consumables used up doing the work: electrical tape, wire nuts and marrettes, bulk wire connectors, staples, cable straps and clips, screws, bolts, nuts, washers, anchors, cable ties, sealant, silicone, duct seal, PVC cement, primer and glue, pulling lube, fish tape, labels, sandpaper, rags, blades, drill bits, anti-oxidant compound.',
+  '- "tool": tools and equipment the electrician keeps: ladders, testers and meters, tool kits and tool boxes, screwdrivers, drills, saws, augers, vacuums, safety gear.',
+  '- "part": everything else, including boxes, fittings, locknuts, bushings, connectors, wire, cable, conduit, devices, breakers, fixtures and lumber that is installed. When in doubt, "part".',
+  'Answer with JSON only: {"items":[{"i":1,"n":"...","k":"part"}]} with exactly one entry per input line, "i" being the input line\'s number.'
+].join('\n');
+var JF_TOOL_ = /\b(ladder|tester|multimeter|manometer|tool ?(kit|box|set|bag)|packout|screwdriver|flashlight|vacuum|respirator|safety glasses|hard hat|impact driver|hammer drill|drill driver|tone (&|and) probe|clamp meter|drain auger)\b/i;
+var JF_NEVER_MISC_ = /\b(receptacles?|switch(es)?|dimmers?|plates?|box(es)?|breakers?|panels?|load ?cent(re|er)s?|disconnects?|fixtures?|lights?|lamps?|conduit|gfci|afci|alarms?|detectors?|thermostats?|timers?|sensors?|meters?|ground rods?|transformers?|drivers?|contactors?|relays?|cable(?! (ties?|straps?|clips?|staples?))|wire(?! (nuts?|connectors?|ties?)))\b/i;
+function jfIsTool_(s) { return JF_TOOL_.test(String(s || '')); }
+function jfHash_(s) {
+  s = String(s); var a = 5381, b = 0;
+  for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); a = ((a << 5) + a + c) | 0; b = (c + (b << 6) + (b << 16) - b) | 0; }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36) + s.length.toString(36);
+}
+function jfAiOk_(input, n) {
+  n = String(n || '').replace(/[,;]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!n || n.length > 90 || /[$\n]/.test(n)) return '';
+  var have = String(input).match(/\d+/g) || [], all = have.join(' '), nums = n.match(/\d+/g) || [];
+  if (nums.some(function (x) { return have.indexOf(x) < 0 && all.indexOf(x) < 0; })) return '';          // a number that was not there
+  var stop = { the: 1, and: 1, with: 1, for: 1, per: 1, set: 1 }, words = function (t) { return (lc_(t).match(/[a-z]{3,}/g) || []).filter(function (w) { return !stop[w]; }); };
+  var inW = words(input), shared = words(n).some(function (w) { return inW.some(function (v) { return v.indexOf(w.slice(0, 4)) === 0 || w.indexOf(v.slice(0, 4)) === 0; }); });
+  if (!shared && !(nums.length && nums.every(function (x) { return have.indexOf(x) >= 0; }))) return '';   // shares nothing with the part
+  return n.replace(JF_BRANDS_, ' ').replace(/\s+/g, ' ').trim();
+}
+function jfAiNames_(names) {
+  var out = {}, need = [], cache = null, keyOf = {};
+  try { cache = CacheService.getScriptCache(); } catch (e) {}
+  names.forEach(function (n) { keyOf[n] = 'jfnm_' + jfHash_(n); });
+  var got = {}; try { if (cache && names.length) got = cache.getAll(names.map(function (n) { return keyOf[n]; })) || {}; } catch (e) {}
+  names.forEach(function (n) { var v = got[keyOf[n]]; if (v) { try { out[n] = JSON.parse(v); return; } catch (e) {} } if (need.indexOf(n) < 0) need.push(n); });
+  if (!need.length) return out;
+  try {
+    var r = geminiGenerate_({ contents: [{ parts: [{ text: JF_NAME_PROMPT_ + '\n\nINPUT:\n' + need.map(function (n, i) { return (i + 1) + '. ' + n; }).join('\n') }] }],
+                              generationConfig: { temperature: 0, responseMimeType: 'application/json' } });
+    var c = r && r.candidates && r.candidates[0], txt = c && c.content && c.content.parts && c.content.parts[0] && c.content.parts[0].text;
+    var arr = (JSON.parse(String(txt || '{}').replace(/^```(json)?|```$/g, '')) || {}).items || [], put = {};
+    arr.forEach(function (a) {
+      var i = Number(a && a.i) - 1, n = need[i]; if (!n || out[n]) return;
+      var nm = jfAiOk_(n, a.n); if (!nm) return;
+      out[n] = { n: nm, k: /^(part|misc|tool)$/.test(a.k) ? a.k : 'part' }; put[keyOf[n]] = JSON.stringify(out[n]);
+    });
+    try { if (cache && Object.keys(put).length) cache.putAll(put, 21600); } catch (e) {}
+  } catch (e) {}
+  return out;
+}
+/* a part's kind on the invoice: "tool" (left off, Paul told), "misc" (into Misc.), or "part" */
+function jfKind_(raw, names) {
+  var ai = (names || {})[raw], nm = ai ? ai.n : jfCustName_(raw);
+  if ((ai && ai.k === 'tool') || jfIsTool_(raw)) return 'tool';
+  if (jfIsMisc_(raw) || jfIsMisc_(nm) || (ai && ai.k === 'misc' && !JF_NEVER_MISC_.test(nm))) return 'misc';
+  return 'part';
+}
+
 /* ---------------- the materials line ---------------- */
 var JF_NOUNS_ = ['box','breaker','receptacle','switch','connector','plate','cover','fixture','light','lamp','bulb','fitting','coupling','clamp',
   'fuse','plug','cord','bushing','locknut','elbow','body','ring','rod','panel','disconnect','timer','sensor','detector','alarm','fan','heater',
@@ -169,14 +284,16 @@ function jfRank_(s) {
 }
 /* The one Materials line's words: item names only, plural when more than one, no counts or lengths, the
  * shelf bits as "Misc." last, "electrical permit" before it. */
-function jfSummary_(billed, hasPermit) {
+function jfSummary_(billed, hasPermit, names) {
   var seen = {}, out = [], misc = false;
   billed.forEach(function (it) {
-    var nm = jfPlain_(it.name || it.desc).replace(/,/g, ' ').replace(/\s+/g, ' ').trim(); if (!nm) return;
-    if (jfIsMisc_(nm)) { misc = true; return; }
+    var raw = String(it.name || it.desc || ''), ai = (names || {})[raw];
+    var nm = String(ai ? ai.n : jfCustName_(raw)).replace(/,/g, ' ').replace(/\s+/g, ' ').trim(); if (!nm) return;
+    if (jfKind_(raw, names) === 'misc') { misc = true; return; }
+    var r = jfRank_(nm);                                            // ranked on the singular: "breakers" is still panel gear
     if (Number(it.qty) > 1 && !jfByLength_(it.uom, nm)) nm = jfPlural_(nm);
     var low = nm.toLowerCase(); if (seen[low]) return; seen[low] = 1;
-    out.push({ s: /^[A-Z][a-z]/.test(nm) ? nm.charAt(0).toLowerCase() + nm.slice(1) : nm, r: jfRank_(nm), i: out.length });   // capital only at the start of the line
+    out.push({ s: /^[A-Z][a-z]/.test(nm) ? nm.charAt(0).toLowerCase() + nm.slice(1) : nm, r: r, i: out.length });   // capital only at the start of the line
   });
   out.sort(function (a, b) { return a.r - b.r || a.i - b.i; });
   var parts = out.map(function (o) { return o.s; });
@@ -185,14 +302,15 @@ function jfSummary_(billed, hasPermit) {
   var s = parts.join(', ');
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
 }
-function jfMaterials_(items, permits) {
-  var billed = items.filter(function (it) { return Number(it.qty) > 0; }), cost = 0;
-  billed.forEach(function (it) { cost += (Number(it.unit) || 0) * Number(it.qty); });
+function jfMaterials_(items, permits, names) {
+  var billed = items.filter(function (it) { return Number(it.qty) > 0; }), cost = 0, misc = 0;
+  billed.forEach(function (it) { var c = (Number(it.unit) || 0) * Number(it.qty); cost += c; if (jfKind_(String(it.name || it.desc || ''), names) === 'misc') misc += c; });
   cost = jfR2_(cost);
   var permit = jfR2_(permits.reduce(function (a, p) { return a + (Number(p.cost) || 0); }, 0));
   var tier = moneyTier_(cost), price = billed.length ? jfR2_(cost * (1 + tier)) : 0;
   return { billed: billed, cost: cost, tier: tier, pct: Math.round(tier * 100), partsPrice: price, permit: permit,
-           line: jfR2_(price + permit), desc: (billed.length || permits.length) ? jfSummary_(billed, permits.length > 0) : '' };
+           line: jfR2_(price + permit), desc: (billed.length || permits.length) ? jfSummary_(billed, permits.length > 0, names) : '',
+           miscPct: cost > 0 ? Math.round(misc / cost * 100) : 0 };
 }
 
 /* ---------------- the labour lines ---------------- */
@@ -416,7 +534,8 @@ function jfBuild_(user, po, job, p) {
     P.items.push({ k: 'A:' + sku, sku: sku, desc: String(row[M_DESC - 1] || ''), name: String(row[M_DESC - 1] || ''), uom: String(row[M_UNIT - 1] || ''),
                    unit: Number(row[M_PRICE - 1]) || 0, qty: Math.max(0, Number(a.qty) || 0), from: 'added', sups: [], invs: [] });
   });
-  var M = jfMaterials_(P.items, P.permits);
+  var NM = jfInvoiceNames_(P.items), toolsOff = jfToolsOff_(P.items, NM);
+  var M = jfMaterials_(P.items, P.permits, NM);
   var noCost = M.billed.filter(function (it) { return !(Number(it.unit) > 0); });
   if (noCost.length) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: a part has no price on file yet.',
     reason: noCost.length + (noCost.length === 1 ? ' part has' : ' parts have') + ' no price on file.',
@@ -449,6 +568,8 @@ function jfBuild_(user, po, job, p) {
   if (H.topped > 0) flags.push('journeyman raised ' + H.topped + ' h to match the apprentice');
   if (N.drifted !== undefined && N.why) flags.push('number ' + N.doc + ' (' + N.why + ')');
   if (C.created) flags.push('new QuickBooks customer ' + C.name);
+  if (toolsOff.length) flags.push('not billed: ' + toolsOff.join(', ') + ' (tool' + (toolsOff.length > 1 ? 's' : '') + ') - add it in QuickBooks if the customer pays for it');
+  if (M.miscPct > 15) flags.push('Misc. is ' + M.miscPct + '% of the parts cost - check nothing real got swept in');
   if (H.bare) flags.push('journeyman line left without words - choose the wording for both labour lines');
   var cust = jfCustomers_().filter(function (c) { return c.id === C.id; })[0] || {};
   var email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cust.email || '') ? cust.email : (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(J.email) ? J.email : '');
@@ -495,6 +616,33 @@ function jfBuild_(user, po, job, p) {
     materialsDesc: M.desc, flags: flags, checks: checks, customerId: C.id, created: !!C.created, qbId: String(back.Id || inv.Id || '') });
   jfDoneSet_(po, job, res);
   return res;
+}
+
+/* The customer's words for every part going on the invoice (Gemini, else the plain cleanup). */
+function jfInvoiceNames_(items) {
+  var names = [];
+  items.forEach(function (it) { var nm = String(it.name || it.desc || ''); if (Number(it.qty) > 0 && nm && names.indexOf(nm) < 0) names.push(nm); });
+  try { return jfAiNames_(names); } catch (e) { return {}; }
+}
+/* A tool bought on the job (a ladder, a tester) is never billed on the spot: left off, and named to Paul. */
+function jfToolsOff_(items, names) {
+  var off = [];
+  items.forEach(function (it) { var raw = String(it.name || it.desc || '');
+    if (Number(it.qty) > 0 && jfKind_(raw, names) === 'tool') { var w = (names[raw] && names[raw].n) || jfCustName_(raw); if (off.indexOf(w) < 0) off.push(w); it.qty = 0; } });
+  return off;
+}
+/* action "jfPreview" (admins, reads only): the parts line the invoice would get now - each part's words, its kind,
+ * the tools left off, the Misc. share - without building anything. */
+function jfPreview_(user, p) {
+  requireAdmin_(user);
+  JF_HF_ = {};
+  var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
+  var P = jfParts_(po, job), NM = jfInvoiceNames_(P.items);
+  var rows = P.items.filter(function (it) { return Number(it.qty) > 0; }).map(function (it) {
+    var raw = String(it.name || it.desc || ''); return { part: raw, words: (NM[raw] && NM[raw].n) || jfCustName_(raw), kind: jfKind_(raw, NM), by: NM[raw] ? 'ai' : 'plain', qty: it.qty };
+  });
+  var toolsOff = jfToolsOff_(P.items, NM), M = jfMaterials_(P.items, P.permits, NM);
+  return { po: po, jobSite: job, desc: M.desc, partsCost: M.cost, pct: M.pct, materials: M.line, permit: M.permit, miscPct: M.miscPct, toolsOff: toolsOff, rows: rows };
 }
 
 /* ---------------- kept between taps ---------------- */
