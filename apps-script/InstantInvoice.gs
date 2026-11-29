@@ -275,6 +275,7 @@ function jfByLength_(uom, s) {
   return /\b(cable|wire|conduit|teck|nmd90|nmwu|acwu|emt|loomex|romex)\b/i.test(s) && !JF_FITTING_.test(s);
 }
 function jfRank_(s) {
+  s = String(s || '').replace(/\b\d+-(wire|pole|gang|way|conductor|phase)\b/gi, ' ');   // "3-pole 4-wire receptacle" is a device, not wire
   if (/\b(panel|load ?cent(re|er)|breaker|disconnect|meter|main|service|transformer)\b/i.test(s)) return 0;
   if (/\b(box|boxes|fitting|connector|coupling|ring|bushing|locknut|clamp|elbow|gland|hub|nipple|reducer|bracket|hanger)s?\b/i.test(s)) return 2;   // a cable connector is a fitting
   if (/\b(cable|wire|conduit|teck|nmd90|nmwu|acwu|emt|pvc|loomex|romex)\b/i.test(s)) return 1;
