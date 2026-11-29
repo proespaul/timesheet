@@ -530,6 +530,8 @@
   .jfhe button{flex:none; padding:4px 10px}
   .jfedit{margin:6px 0 4px; padding:8px 10px; border:1px solid var(--accent); border-radius:12px; background:#f4f8fd}
   .jfedit input{margin:4px 0; min-width:0}
+  .jfout{margin:6px 0 10px; border-color:var(--warn); background:#fffaf0}
+  .jfoutrow{display:flex; align-items:center; gap:10px; padding:8px 0; border-top:1px solid var(--line)}
 </style>
 </head>
 <body>
@@ -8515,7 +8517,7 @@ function renderClockOutReview(){
   sheet(`
     <h2 style="margin-bottom:2px">Review your day</h2>
     <p class="small muted" style="margin-top:0">Fix anything that's wrong, then Submit — your time keeps running until you do.</p>
-    ${c.finish?`<div class="banner sync" style="margin:8px 0">🏁 <b>Job finished.</b> What you write under "What did you work on" is the work description on the customer's invoice. After Submit you check the parts, then the invoice is built.</div>`:''}
+    ${c.finish?`<div class="banner sync" style="margin:8px 0">🏁 <b>Job finished.</b> What you write under "What did you work on" is the work description on the customer's invoice. After Submit: clock out anyone still on the clock, check the hours and parts, then build the invoice.</div>`:''}
     <div class="card" style="margin:10px 0">
       <div class="row between">
         <div><b id="coJobName">${esc(c.jobSite||c.company||'—')}</b>
@@ -11619,7 +11621,7 @@ function jfStartReview_(){
 }
 
 /* from coCommit_: Submit was accepted. The parts wait for the clock-out (and the parts logged with it) to land. */
-function jfFromClock_(c){ jf={ po:c.poNumber||'', jobSite:c.jobSite||c.company||'', customer:c.jobSite||c.company||'', stage:'clock', reqId:'' }; jfPaint_(); }
+function jfFromClock_(c){ jf={ po:c.poNumber||'', jobSite:c.jobSite||c.company||'', customer:c.jobSite||c.company||'', stage:'clock', reqId:'', myFinish:c.outAt||'' }; jfPaint_(); }
 async function jfClockLanded_(c, r, matP){
   const j=jf; if(!j || j.stage!=='clock') return;
   if (r && r.queued){ j.stage='queued'; jfPaint_(); return; }
@@ -11686,6 +11688,57 @@ function jfHoursHtml_(j){
         ${(p.me||admin)?`<button class="ghost" onclick="jfShiftEdit_(${pi},${si})">Edit</button>`:''}</div>`).join('')}
     </div>`).join('')+
     ((H.lines||[]).length?`<div class="small" style="padding:8px 0;border-top:1px solid var(--line)"><b>On the invoice:</b> ${H.lines.map(l=>esc(l.role)+' '+esc(jfNum_(l.qty))+' h').join(' · ')}</div>`:'');
+}
+/* v189 - THE ONE CLOSING THE JOB CLOCKS OUT THE CREW (Paul, 29 Nov: "whoever is closing the job has the option to
+   clock out everyone at a certain time appropriate for them but by default everyone will have the same preset as his
+   time unless he changes theirs depending on the situation"; office v156). Anyone else still on the clock on this job
+   is listed at the top with a finish box set to yours (the finish you just gave on your own review, else your last
+   finish on this job today, else now); change anyone's, untick anyone who is staying, and Clock them out. Later today
+   is a clock-out set ahead, as on their own phone: the office sees it on Today. Their hours come straight back. */
+function jfMyFinish_(j){
+  if(j.myFinish) return fmtHM(j.myFinish);
+  const me=lc(S.me&&S.me.email), today=localDateStr(new Date());
+  const mine=(S.entries||[]).find(e=>e && e.ClockOut && localDateStr(new Date(e.ClockOut))===today
+    && (j.po ? String(e['PO#']||'').toUpperCase()===String(j.po).toUpperCase() : lc(e['Customer/Job Site'])===lc(j.jobSite)));
+  return fmtHM(mine ? mine.ClockOut : new Date().toISOString());
+}
+function jfCrewOutHtml_(j, others){
+  if(!others || !others.length) return '';
+  const def=jfMyFinish_(j), one=others.length===1;
+  return `<div class="card jfout" id="jfOut">
+      <div style="font-weight:800">⏱ Still on the clock on this job</div>
+      <p class="small muted" style="margin:2px 0 4px">Everyone gets your finish time unless you change theirs. Untick anyone who is staying on.</p>
+      ${others.map((o,i)=>`<div class="jfoutrow">
+          <label style="display:flex;gap:8px;align-items:center;margin:0;flex:1;min-width:0;font-weight:400;color:var(--text);font-size:.95rem"><input type="checkbox" id="jfoOn${i}" checked style="width:auto;margin:0">
+            <span style="min-width:0"><b>${esc(o.name)}</b><br><span class="small muted">on since ${esc(fmtTime(o.since))}</span></span></label>
+          <div style="flex:none;width:136px"><input type="time" id="jfoAt${i}" value="${esc(def)}" style="margin:0" aria-label="Finish for ${esc(o.name)}"></div>
+        </div>`).join('')}
+      <button style="width:100%;margin-top:10px" onclick="jfCrewOut_(this)">Clock ${one?esc(String(others[0].name).split(' ')[0]):'them'} out</button>
+    </div>`;
+}
+async function jfCrewOut_(btn){
+  const j=jf, L=j&&j.list; if(!j||!L) return;
+  if(!S.online) return toast('Needs a connection.');
+  const me=lc(S.me&&S.me.email), others=(L.open||[]).filter(o=>lc(o.email)!==me), today=localDateStr(new Date()), people=[];
+  for(let i=0;i<others.length;i++){
+    const on=document.getElementById('jfoOn'+i); if(on && !on.checked) continue;
+    const t=val('jfoAt'+i); if(!t) return toast('Pick a finish time for '+others[i].name+'.');
+    const at=new Date(today+'T'+t);
+    if(others[i].since && !(at>new Date(others[i].since))) return toast(others[i].name+"'s finish is before they came on the clock.");
+    people.push({ email:others[i].email, name:others[i].name, entryId:others[i].entryId, at:at.toISOString() });
+  }
+  if(!people.length) return toast('Tick who to clock out.');
+  const label=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>';
+  try{
+    const r=await api('jobFinishClockOut',{ po:j.po, jobSite:j.jobSite, people, tapAt:new Date().toISOString() },{timeout:90000});
+    if(jf!==j) return;
+    if(r.off){ toast(r.reason||'Switched off.'); btn.disabled=false; btn.textContent=label; return; }
+    if(Array.isArray(r.open)) L.open=r.open;
+    if(r.hours) L.hours=r.hours;
+    const good=(r.done||[]).filter(d=>d.ok), bad=(r.done||[]).filter(d=>!d.ok);
+    jfPaint_();
+    toast((good.length?'Clocked out: '+good.map(d=>String(d.name).split(' ')[0]+' to '+fmtTime(d.to)).join(', ')+'.':'')+(bad.length?' Not done: '+bad.map(d=>d.name+' ('+d.error+')').join(', ')+'.':''), 7000);
+  }catch(e){ toast(e.message, 6000); btn.disabled=false; btn.textContent=label; }
 }
 /* v187 - THE CREW EDIT THEIR OWN HOURS RIGHT HERE (Paul, 28 Nov: "they should be able to edit their own hours.
    theyre the one building the invoice. the office is only checking it"). Edit on a shift opens its start, finish
@@ -11786,7 +11839,7 @@ function jfPartsHtml_(j){
   const rows=j.items.map((it,i)=>jfRowHtml_(it, i, money?j.costs[it.k]:null)).join('');
   return `${L.waiting?jfWaitHtml_(j):''}
     ${mine?`<div class="banner ot" style="margin:6px 0">⏱ You're still clocked in on this job. Clock out first.</div>`:''}
-    ${others.length?`<div class="banner ot" style="margin:6px 0">⏱ ${esc(others.map(o=>o.name).join(' and '))} ${others.length>1?'are':'is'} still clocked in on this job — they clock out first, then build it.</div>`:''}
+    ${jfCrewOutHtml_(j, others)}
     ${j.partsLate?`<div class="banner offline" style="margin:6px 0">📶 The parts you logged are still on their way to the office. If one is missing below, add it.</div>`:''}
     <h3 style="margin:8px 0 2px">1. Check the hours</h3>
     <p class="small muted" style="margin-top:0">Everyone's time on this job, rounded to the half hour, as it goes on the invoice.</p>
@@ -11868,6 +11921,9 @@ function jfSum_(){
 async function jfBuildGo_(){
   const j=jf; if(!j||j.stage!=='parts') return;
   if(!S.online) return toast('Needs a connection.');
+  const meE=lc(S.me&&S.me.email), still=((j.list&&j.list.open)||[]).filter(o=>lc(o.email)!==meE);   // v189
+  if(still.length){ const c=document.getElementById('jfOut'); if(c) c.scrollIntoView({behavior:'smooth', block:'start'});
+    return toast(still.map(o=>String(o.name).split(' ')[0]).join(' and ')+(still.length>1?' are':' is')+' still on the clock - clock them out at the top first.', 6000); }
   const items=j.items.map(it=>({ k:it.k, qty:Number(it.qty)||0 }));
   const added=j.added.filter(a=>Number(a.qty)>0).map(a=>({ sku:a.sku, qty:Number(a.qty)||0, name:a.name, uom:a.uom }));
   j.stage='build'; jfPaint_();

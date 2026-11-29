@@ -320,9 +320,14 @@ function jfRound_(h) { return Math.floor((Number(h) || 0) * 2 + 0.5 + 1e-9) / 2;
 function jfNotes_(list) {
   var seen = {}, out = [];
   list.forEach(function (n) {
-    String(n || '').split(/[\n;]+/).forEach(function (t) {
-      t = t.replace(/\b[RCI]\s?-?\d{5}\b/gi, '').replace(/\s+/g, ' ').replace(/^[\s,.-]+|[\s,.-]+$/g, '').trim();
-      if (!t || seen[t.toLowerCase()]) return; seen[t.toLowerCase()] = 1; out.push(t);
+    String(n || '').split(/\s*\|\s*/).forEach(function (seg) {          // the office adds its own notes after " | "
+      // v156 - its warnings ("⚠ break ... never ended", "⚠ 15h shift - check for forgotten clock-out", "forgot clock-out -
+      // fixed in app") and links are for the office, never the customer's invoice
+      if (/^\s*\u26a0|forgot clock-?out|fixed in app|check for forgotten|was never ended|https?:\/\//i.test(seg)) return;
+      seg.split(/[\n;]+/).forEach(function (t) {
+        t = t.replace(/\b[RCI]\s?-?\d{5}\b/gi, '').replace(/\s+/g, ' ').replace(/^[\s,.-]+|[\s,.-]+$/g, '').trim();
+        if (!t || seen[t.toLowerCase()]) return; seen[t.toLowerCase()] = 1; out.push(t);
+      });
     });
   });
   var s = out.map(function (t) { return t.charAt(0).toUpperCase() + t.slice(1); }).join('. ');
@@ -497,6 +502,47 @@ function jfHoursView_(user, H) {
     noRate: H.unknown.length > 0
   };
 }
+/* v156 - THE ONE CLOSING THE JOB CLOCKS OUT THE CREW (Paul, 29 Nov: "whoever is closing the job has the option to
+ * clock out everyone at a certain time appropriate for them but by default everyone will have the same preset as his
+ * time unless he changes theirs depending on the situation"). Action "jobFinishClockOut": shifts still open on THIS
+ * job only, each closed at the time given - later today is a clock-out set ahead, as on the person's own phone (the
+ * office sees it on Today; a clock-in before then cuts it short). Breaks they tracked are kept. Nothing goes in their
+ * notes (no word of it can reach an invoice); the Edit Log and the Activity Log say who closed it. Answers with the
+ * job's hours read again, so the screen shows them at once. Your own shift is closed with Clock Out, never here. */
+function jobFinishClockOut_(user, p) {
+  JF_HF_ = {};
+  var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
+  if (!po && !job) throw new Error('No job given.');
+  if (!jfOn_()) return { po: po, jobSite: job, off: true, reason: 'Invoices on the spot are switched off.' };
+  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can close it.');
+  var tap = p.tapAt ? clientTime_(p.tapAt) : new Date(); if (!tap || isNaN(tap)) tap = new Date();
+  var openNow = {}; (jfHoursOnFile_(po, job).open || []).forEach(function (o) { openNow[String(o.entryId)] = o; });
+  var emps = {}; listEmployees_(jfSys_()).employees.forEach(function (e) { emps[lc_(e.email)] = e; });
+  var done = [];
+  (Array.isArray(p.people) ? p.people : []).slice(0, 12).forEach(function (q) {
+    var id = String(q && q.entryId || ''), o = openNow[id];
+    if (!o) { done.push({ entryId: id, name: String(q && q.name || q && q.email || ''), ok: false, error: 'not on the clock on this job any more' }); return; }
+    if (lc_(o.email) === lc_(user.email)) { done.push({ entryId: id, name: o.name, ok: false, error: 'clock yourself out with Clock Out' }); return; }
+    var at = new Date(q.at); if (isNaN(at)) { done.push({ entryId: id, name: o.name, ok: false, error: 'no finish time' }); return; }
+    var emp = emps[lc_(o.email)] || {};
+    var target = { email: lc_(o.email), name: emp.name || o.name, role: emp.role || 'employee', permissions: emp.permissions || {} };
+    var pp = { entryId: id, at: at.toISOString(), ahead: at.getTime() > tap.getTime(), tapAt: tap.toISOString() };
+    try {
+      var r = punchLock_(target, 'clockOut', pp, function () { return clockOut_(target, pp); });
+      try { editLogSheet_().appendRow([newId_(), new Date().toISOString(), id, target.email, user.email,
+          'clocked out at Job finished by ' + (user.name || user.email), 'Clock out', 'on the clock', editShow_(at.toISOString(), 'time')]); } catch (eL) {}
+      done.push({ entryId: id, name: target.name, ok: true, hours: Number(r && r.hours) || 0, to: at.toISOString() });
+    } catch (e) { done.push({ entryId: id, name: target.name, ok: false, error: String(e && e.message || e).slice(0, 200) }); }
+  });
+  try { log_(user, 'jobFinishClockOut', job, po, done.map(function (d) { return d.name + (d.ok ? ' clocked out to ' + editShow_(d.to, 'time') + ' (' + d.hours + ' h)' : ': ' + d.error); }).join('; ')); } catch (e) {}
+  try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {}
+  JF_HF_ = {};
+  var out = { po: po, jobSite: job, done: done };
+  try { var hf = jfHoursOnFile_(po, job); out.open = (hf.open || []).map(function (o) { return { name: o.name, email: o.email, since: o.since, entryId: o.entryId }; }); } catch (e) { out.open = []; }
+  try { out.hours = jfHoursView_(user, jfHours_(po, job)); } catch (e) {}
+  return out;
+}
+
 /* action "jobFinishHold": the crew say the hours need checking. Nothing is built; Paul gets it on Today with their
  * note and their part quantities, fixes the hours and taps Build it now. */
 function jobFinishHold_(user, p) {
@@ -552,7 +598,7 @@ function jfBuild_(user, po, job, p) {
   // 1. hours: nobody still on the clock
   var H = jfHours_(po, job);
   if (H.open.length) return Object.assign(base, { stopped: true, open: H.open.map(function (o) { return o.name; }),
-    reason: H.open.map(function (o) { return o.name; }).join(' and ') + (H.open.length > 1 ? ' are' : ' is') + ' still clocked in on this job. Clock out first, then tap Job finished again.' });
+    reason: H.open.map(function (o) { return o.name; }).join(' and ') + (H.open.length > 1 ? ' are' : ' is') + ' still clocked in on this job. Clock them out at the top of the Job finished screen, then build it.' });
   if (H.unknown.length) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: a billed rate needs setting first.',
     reason: H.unknown.join(', ') + ' has no billed rate that matches QuickBooks.', question: 'Set a charged rate on Team for ' + H.unknown.join(', ') + ', then tap Build it now.' });
   // 2. parts: the crew's quantities over the office's own list (costs never come from the phone)
