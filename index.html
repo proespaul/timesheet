@@ -528,6 +528,8 @@
   .jfhp:last-child{border-bottom:none}
   .jfhe{display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:.86rem; color:var(--muted); padding:2px 0 2px 10px; border-left:3px solid var(--line); margin-top:4px}
   .jfhe button{flex:none; padding:4px 10px}
+  .jfedit{margin:6px 0 4px; padding:8px 10px; border:1px solid var(--accent); border-radius:12px; background:#f4f8fd}
+  .jfedit input{margin:4px 0}
 </style>
 </head>
 <body>
@@ -11679,30 +11681,66 @@ function jfHoursHtml_(j){
         <div style="min-width:0"><b>${esc(p.name)}</b>${p.me?' <span class="small muted">(you)</span>':''}${p.role?` <span class="small muted">· ${esc(p.role)}</span>`:''}</div>
         <div style="flex:none;font-weight:800;font-size:1.05rem">${esc(jfNum_(p.billed))} h</div></div>
       <div class="small muted">${p.billed!==p.raw?`${esc(jfNum_(p.raw))} h on the clock, rounded to ${esc(jfNum_(p.billed))} h`:`${esc(jfNum_(p.raw))} h on the clock`}${p.pending?` · <span style="color:var(--warn)">${esc(jfNum_(p.pending))} h waiting for approval</span>`:''}</div>
-      ${(p.shifts||[]).map((sh,si)=>`<div class="jfhe"><span>${esc(fmtDay(sh.in||sh.date))} · ${esc(fmtTime(sh.in))}–${esc(fmtTime(sh.out))} · ${esc(jfNum_(sh.hours))} h${sh.status==='pending'?' · waiting':''}</span>
-        ${(p.me||admin)?`<button class="ghost" onclick="jfHoursFix_(${pi},${si})">Fix</button>`:''}</div>`).join('')}
+      ${(p.shifts||[]).map((sh,si)=> (j.editing && j.editing.pi===pi && j.editing.si===si && (p.me||admin)) ? jfShiftEditorHtml_(sh, pi, si)
+        : `<div class="jfhe"><span>${esc(fmtDay(sh.in||sh.date))} · ${esc(fmtTime(sh.in))}–${esc(fmtTime(sh.out))} · ${esc(jfNum_(sh.hours))} h${sh.status==='pending'?' · waiting':''}</span>
+        ${(p.me||admin)?`<button class="ghost" onclick="jfShiftEdit_(${pi},${si})">Edit</button>`:''}</div>`).join('')}
     </div>`).join('')+
     ((H.lines||[]).length?`<div class="small" style="padding:8px 0;border-top:1px solid var(--line)"><b>On the invoice:</b> ${H.lines.map(l=>esc(l.role)+' '+esc(jfNum_(l.qty))+' h').join(' · ')}</div>`:'');
 }
-function jfHoldHtml_(j){
-  if(S.me && S.me.role==='admin') return '';   // Paul fixes them himself
-  return `<button class="ghost" style="padding:6px 2px" onclick="jfHoldOpen_()">Hours look wrong? Send it to Paul</button>
-    <div id="jfHoldBox" class="hidden" style="margin:4px 0 6px">
-      <textarea id="jfHoldNote" rows="2" placeholder="What looks wrong? e.g. I forgot to clock out on Tuesday"></textarea>
-      <button class="secondary" style="width:100%" onclick="jfHold_()">Send to Paul — he fixes the hours and builds it</button>
+/* v187 - THE CREW EDIT THEIR OWN HOURS RIGHT HERE (Paul, 28 Nov: "they should be able to edit their own hours.
+   theyre the one building the invoice. the office is only checking it"). Edit on a shift opens its start, finish
+   and break in place; Save changes the entry - the office checks it after (an approved shift goes back to it, as
+   any edit does; Paul's own edit is the office's check, approved as it is saved) - and the hours are read again
+   for the invoice. More changes opens the full Edit entry. Nothing waits on the office before the build. */
+function jfShiftAt_(pi, si){ const H=jf&&jf.list&&jf.list.hours, p=H&&H.people[pi]; return p ? { p, sh:(p.shifts||[])[si] } : null; }
+function jfShiftEditorHtml_(sh, pi, si){
+  const st=sh.in?fmtHM(sh.in):'', fn=sh.out?fmtHM(sh.out):'', bm=Math.round((Number(sh.breakHrs)||0)*60);
+  return `<div class="jfedit">
+      <div class="small" style="font-weight:700;margin-bottom:2px">${esc(fmtDay(sh.in||sh.date))}</div>
+      <div class="row" style="gap:8px;align-items:flex-end">
+        <div class="grow"><label style="margin-top:0">Start</label><input id="jfeIn" type="time" value="${esc(st)}" onchange="jfShiftCalc_()"></div>
+        <div class="grow"><label style="margin-top:0">Finish</label><input id="jfeOut" type="time" value="${esc(fn)}" onchange="jfShiftCalc_()"></div>
+        <div style="flex:none;width:82px"><label style="margin-top:0">Break min</label><input id="jfeBrk" type="number" inputmode="numeric" min="0" step="5" value="${bm}" oninput="jfShiftCalc_()"></div>
+      </div>
+      <div class="small" id="jfeTot" style="margin:0 0 8px"></div>
+      <div class="row" style="gap:8px"><button class="secondary grow" onclick="jfShiftCancel_()">Cancel</button><button class="grow" onclick="jfShiftSave_(${pi},${si},this)">Save</button></div>
+      <button class="ghost" style="padding:6px 2px" onclick="jfHoursFix_(${pi},${si})">More changes (the day, the job, notes)</button>
     </div>`;
 }
-function jfHoldOpen_(){ const b=document.getElementById('jfHoldBox'); if(b){ b.classList.toggle('hidden'); const t=document.getElementById('jfHoldNote'); if(t && !b.classList.contains('hidden')) t.focus(); } }
-async function jfHold_(){
-  const j=jf; if(!j||j.stage!=='parts') return;
-  if(!S.online) return toast('Needs a connection.');
-  const note=val('jfHoldNote').trim();
-  if(note.length<3) return toast('Say what looks wrong, so Paul knows what to fix.');
-  const items=j.items.map(it=>({ k:it.k, qty:Number(it.qty)||0 })), added=j.added.filter(a=>Number(a.qty)>0).map(a=>({ sku:a.sku, qty:Number(a.qty)||0, name:a.name, uom:a.uom }));
-  j.stage='build'; jfPaint_();
-  try{ const r=await api('jobFinishHold',{ po:j.po, jobSite:j.jobSite, note, items, added },{timeout:90000}); if(jf!==j) return; j.res=r; j.stage='result'; }
-  catch(e){ if(jf!==j) return; j.stage='parts'; toast(e.message, 6000); }
-  jfPaint_();
+function jfShiftEdit_(pi, si){ if(!jf) return; jf.editing={ pi, si }; jfHoursPaint_(); }
+function jfShiftCancel_(){ if(!jf) return; jf.editing=null; jfHoursPaint_(); }
+function jfHoursPaint_(){ const box=document.getElementById('jfHours'); if(box && jf) box.innerHTML=jfHoursHtml_(jf); if(jf && jf.editing) jfShiftCalc_(); }
+function jfShiftTimes_(){
+  const e=jf&&jf.editing, at=e&&jfShiftAt_(e.pi, e.si), sh=at&&at.sh; if(!sh) return null;
+  const day=localDateStr(sh.in?new Date(sh.in):new Date(String(sh.date||'').slice(0,10)+'T12:00'));
+  const a=val('jfeIn'), b=val('jfeOut'), brk=Math.max(0, Math.round(Number(val('jfeBrk'))||0));
+  if(!a||!b) return { err:'Pick the start and the finish.' };
+  const ci=new Date(day+'T'+a), co=new Date(day+'T'+b);
+  if(!(co>ci)) return { err:'The finish is before the start. A shift past midnight: tap More changes.' };
+  const h=Math.round(((co-ci)/3600000 - brk/60)*100)/100;
+  if(!(h>0)) return { err:'The break is longer than the shift.' };
+  return { day, ci, co, brk, h };
+}
+function jfShiftCalc_(){ const el=document.getElementById('jfeTot'); if(!el) return; const t=jfShiftTimes_();
+  el.innerHTML = !t ? '' : t.err ? `<span style="color:var(--bad)">${esc(t.err)}</span>` : `= <b>${esc(jfNum_(t.h))} h</b> on the clock`; }
+async function jfShiftSave_(pi, si, btn){
+  const j=jf, at=jfShiftAt_(pi, si); if(!j||!at||!at.sh) return;
+  const { p, sh }=at, t=jfShiftTimes_();
+  if(!t||t.err) return toast(t?t.err:'Pick the start and the finish.');
+  if(t.co.getTime()>Date.now()+60000 && localDateStr(t.co)!==localDateStr(new Date())) return toast('A finish set ahead has to be later today.');
+  if(!S.online) return toast('Needs a connection, so the invoice gets these hours.');
+  if(btn){ btn.disabled=true; btn.innerHTML='<span class="spin"></span>'; }
+  const pl={ entryId:sh.id, employeeEmail:p.email, date:t.day, clockIn:t.ci.toISOString(), clockOut:t.co.toISOString(), breakMin:t.brk,
+             reason:'Checked at Job finished', at:new Date().toISOString() };
+  let r=null;
+  try{ r=await apiMutate('editEntry', pl); }
+  catch(e){ toast(e.message, 6000); if(btn){ btn.disabled=false; btn.textContent='Save'; } return; }
+  if(jf!==j) return;
+  if(canApprove() && r && !r.queued) await officeDo_('approveEntry',{ employeeEmail:p.email, entryId:sh.id });   // Paul's edit is the office's check
+  toast(r&&r.queued ? 'Saved on this phone - build the invoice once it has gone to the office.' : canApprove() ? 'Saved.' : 'Saved - the office checks it after.', 5000);
+  j.editing=null;
+  if(p.me) refresh(true);                         // this phone's own entries
+  jfHoursRefresh_();                               // the hours the invoice will use, read again
 }
 function jfHoursFix_(pi, si){
   const j=jf, H=j&&j.list&&j.list.hours, p=H&&H.people[pi], sh=p&&(p.shifts||[])[si]; if(!sh) return;
@@ -11751,7 +11789,7 @@ function jfPartsHtml_(j){
     <h3 style="margin:8px 0 2px">1. Check the hours</h3>
     <p class="small muted" style="margin-top:0">Everyone's time on this job, rounded to the half hour, as it goes on the invoice.</p>
     <div class="card" id="jfHours" style="margin:6px 0;padding:2px 12px">${jfHoursHtml_(j)}</div>
-    ${jfHoldHtml_(j)}
+    ${(S.me && S.me.role==='admin')?'':`<p class="small muted" style="margin:4px 0 0">Your hours wrong? Tap <b>Edit</b> on your shift. Someone else's? They edit their own. The office checks every change after.</p>`}
     <h3 style="margin:14px 0 2px">2. Check the parts used</h3>
     <p class="small muted" style="margin-top:0">Fix any number that's wrong. Set 0 for a part that wasn't used.</p>
     <div class="card" style="margin:6px 0;padding:4px 12px">${rows||'<p class="small muted" style="margin:10px 0">No parts on this job yet.</p>'}<div id="jfAdded">${jfAddedHtml_(j)}</div></div>
