@@ -1,0 +1,550 @@
+/**
+ * InstantInvoice.gs - PCW/PRO Timesheet backend (v152)
+ *
+ * INVOICE ON THE SPOT (Paul, 28 Nov 2026: "find ways so we can build the invoices as instant as possible as
+ * the crew finishes the job, invoices should be quickly accessible for them so that we could give them the
+ * option to pay up"). He chose: the crew tap Job finished and confirm the part quantities (no prices shown);
+ * the office builds the FINAL invoice straight in QuickBooks through its own connection (QboVault.gs, Code.gs
+ * qboApi_); the crew's phone shows the invoice number and total with e-transfer, card (Helcim) and Text it.
+ *   - Hours not approved yet ARE billed, and flagged to Paul (his answer, 28 Nov: "Bill them, flag me").
+ *   - No truck charge is ever added (his answer: "Never add it").
+ *
+ * The invoice is built the way the two invoice routines build it, in one go:
+ *   labour   one line per role: journeyman (item 23, $105), apprentice (item 85, $50); each person's job
+ *            hours rounded to the half hour (.25/.75 up); the journeyman raised to the apprentice's hours
+ *            (and then left without a description); the apprentice line carries the journeyman's words.
+ *   parts    the job's supplier receipts (Job POs) and parts logged off the shelf, at the crew's confirmed
+ *            quantities, at cost; ONE Materials line (item 3) at cost x the tier on the total parts cost
+ *            (43 / 36 / 30 / 20 %), the permit fee inside it AT COST, described in plain words, no counts.
+ *   tax      GST code 3 on every line, QuickBooks works the tax out (TaxExcluded).
+ *   number   the PO's last three digits; taken by another customer -> the highest number in use + 1.
+ *   customer the PO Log's contact / company / email matched to QuickBooks; none -> created; two or more,
+ *            or one of the names Paul always picks himself -> a question for Paul on Today (one tap).
+ * Never sent (EmailStatus is never written), never a second invoice for a job, never a cost, markup or
+ * supplier in front of the crew. A job that already has an invoice is left to Paul.
+ *
+ * Off until Paul switches it on (Admin > QuickBooks > Invoices on the spot).
+ */
+var JF_ = {
+  ON: 'INSTANT_INVOICE', ETRANSFER: 'PAY_ETRANSFER', CARD: 'PAY_CARD_URL',
+  ETRANSFER_DEFAULT: 'admin@proes.ca',
+  CARD_DEFAULT: 'https://pro-electrical-services.myhelcim.com/hosted/?token=832e14cbdffd98dd3bd428',
+  ITEM_J: '23', ITEM_A: '85', ITEM_MAT: '3', TAX: '3', RATE_J: 105, RATE_A: 50,
+  NEVER: { '2': 1, '183': 1, '157': 1 },            // TRIAL, Test, the sample customer
+  ALIAS: [[/\bfuel\s*co\b/i, '125'], [/\bkfc\b/i, '4'], [/\blife church\b/i, '189'], [/\b56 north\b/i, '188'], [/\bnorthern metallic\b/i, '184']],
+  ASK: [/nampa foods/i, /teich?roeb|teiroeb/i, /rick findlay|better living/i, /lavergne|\bjacey\b/i, /apex contracting|polansky|justin baker/i,
+        /peace country wagyu/i, /c4 holdings|craddock/i, /garant/i, /\bbyron\b/i],
+  NOT_PRO: { pcw: 1, gng: 1, general: 1 },
+  BUSY_SECS: 240, REQ_SECS: 21600, WAIT_DAYS: 14
+};
+
+/* The job's hours are read once per request (a crew member's own request reads them for the permission check,
+ * the open shifts and the labour lines). Cleared at the start of every public action. */
+var JF_HF_ = {};
+function jfHoursOnFile_(po, job) { var k = String(po || '') + '|' + String(job || ''); if (!JF_HF_[k]) JF_HF_[k] = jobHoursOnFile_(jfSys_(), po, job); return JF_HF_[k]; }
+function jfOn_() { return PropertiesService.getScriptProperties().getProperty(JF_.ON) === '1'; }
+function jfSys_() { return { email: 'system', role: 'admin', permissions: defaultPermissions_('admin') }; }
+function jfR2_(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+function jfKey_(po, job) { return 'jf_' + fdKey_(po, job); }
+function jfPay_() {
+  var p = PropertiesService.getScriptProperties();
+  return { etransfer: p.getProperty(JF_.ETRANSFER) || JF_.ETRANSFER_DEFAULT, card: p.getProperty(JF_.CARD) || JF_.CARD_DEFAULT };
+}
+
+/* ---------------- the job ---------------- */
+function jfJob_(po, job) {
+  var row = null;
+  try { row = poFillMap_()[String(po || '').trim().toUpperCase()] || null; } catch (e) {}
+  var f = {}; try { f = poFacts_(po) || {}; } catch (e) {}
+  row = row || {};
+  return { po: String(po || '').trim(), job: String(job || row.company || row.contact || '').trim(),
+           contact: String(row.contact || '').trim(), company: String(row.company || '').trim(), email: String(row.email || f.email || '').trim(),
+           phone: String(row.phone || '').trim(), address: String(row.address || '').trim(), status: String(row.status || '').trim(),
+           qb: String(f.qb || '').trim() };
+}
+
+/* ---------------- the parts (with costs; never sent to the crew as they are) ----------------
+ * One row per part: the job's supplier receipts grouped by our SKU (else the description), their quantities
+ * added and their cost averaged by quantity; then parts logged off the shelf for this job that no receipt
+ * carries, at the price they were logged at. A permit fee is kept apart (at cost, never a crew line).
+ * When Paul saved a parts list for the job (Build initial draft), its quantities are the starting point. */
+function jfParts_(po, job) {
+  var sys = jfSys_(), m = jobMaterials_(sys, { jobSite: job, poNumber: po }), map = {}, order = [], permits = [];
+  var names = {}; try { matRows_().rows.forEach(function (r) { var sk = String(r[M_SKU - 1] || '').trim().toUpperCase(); if (sk && !names[sk]) names[sk] = { name: String(r[M_DESC - 1] || '').trim(), unit: String(r[M_UNIT - 1] || '').trim(), price: Number(r[M_PRICE - 1]) || 0 }; }); } catch (e) {}
+  var keyOf = function (sku, desc) { return String(sku || '').trim().toUpperCase() || ('D:' + lc_(desc)); };
+  (m.bought || []).forEach(function (b) {
+    var q = Number(b.qty) || 0, pr = Number(b.price) || 0;
+    if (isPermitSku_(b.sku)) { permits.push({ desc: String(b.desc || 'Electrical permit'), cost: jfR2_(q * pr), supplier: String(b.supplier || ''), invoice: String(b.invoice || '') }); return; }
+    var k = keyOf(b.sku, b.desc); if (!k || k === 'D:') return;
+    var it = map[k];
+    if (!it) { var nm = names[String(b.sku || '').trim().toUpperCase()];
+      it = map[k] = { k: k, sku: String(b.sku || '').trim(), desc: String(b.desc || '').trim(), name: nm && nm.name ? nm.name : '', uom: String(b.uom || (nm && nm.unit) || '').trim(),
+                      bought: 0, cost: 0, qty: 0, from: 'receipt', sups: [], invs: [] }; order.push(k); }
+    it.bought += q; it.cost += q * pr;
+    if (b.supplier && it.sups.indexOf(String(b.supplier)) < 0) it.sups.push(String(b.supplier));
+    if (b.invoice && it.invs.indexOf(String(b.invoice)) < 0) it.invs.push(String(b.invoice));
+  });
+  // off the shelf: logged as used on this job, on none of its receipts (a "parts list" row is Paul's own list, below)
+  (m.used || []).forEach(function (u) {
+    var st = lc_(u.status); if (st.indexOf('to return') === 0 || st === 'parts list') return;
+    var k = keyOf(u.sku, u.desc); if (!k || k === 'D:' || isPermitSku_(u.sku)) return;
+    if (map[k] && map[k].from === 'receipt') return;            // came out of this job's own purchase
+    var q = Number(u.qty) || 0, nm = names[String(u.sku || '').trim().toUpperCase()];
+    var pr = Number(u.price) || (nm ? nm.price : 0);
+    var it = map[k];
+    if (!it) { it = map[k] = { k: k, sku: String(u.sku || '').trim(), desc: String(u.desc || '').trim(), name: nm && nm.name ? nm.name : '', uom: nm && nm.unit ? nm.unit : '',
+                               bought: 0, cost: 0, qty: 0, from: 'shop', sups: [], invs: [] }; order.push(k); }
+    it.bought += q; it.cost += q * pr;
+  });
+  var items = order.map(function (k) { var it = map[k]; it.bought = Math.round(it.bought * 1000) / 1000;
+    it.unit = it.bought > 0 ? it.cost / it.bought : (names[String(it.sku).toUpperCase()] ? names[String(it.sku).toUpperCase()].price : 0);
+    it.qty = Math.max(0, it.bought); return it; }).filter(function (it) { return it.bought > 0; });
+  // Paul's saved parts list, if any: its quantities win, and his own extra lines come along at his cost
+  var saved = null; try { saved = invoiceMaterials_(sys, { po: po, jobSite: job }); } catch (e) {}
+  if (saved && saved.found) {
+    var sq = {}, extra = [];
+    (saved.items || []).forEach(function (x) {
+      if (isPermitSku_(x.sku)) return;
+      var isPo = !!(x.supplier || x.invoice) || x.bought != null;
+      var k = keyOf(x.sku, x.desc);
+      if (isPo && map[k]) sq[k] = (sq[k] || 0) + (Number(x.qty) || 0);
+      else extra.push(x);
+    });
+    (saved.zeros || []).forEach(function (z) { var k = keyOf(z.sku, z.desc); if (z.bought !== null && map[k] && sq[k] == null) sq[k] = 0; });
+    items.forEach(function (it) { if (sq[it.k] != null) it.qty = Math.max(0, sq[it.k]); });
+    extra.forEach(function (x, i) {
+      var nm = names[String(x.sku || '').trim().toUpperCase()];
+      items.push({ k: 'S' + i + ':' + keyOf(x.sku, x.desc), sku: String(x.sku || ''), desc: String(x.desc || ''), name: nm && nm.name ? nm.name : String(x.desc || ''),
+                   uom: String(x.uom || (nm && nm.unit) || ''), bought: 0, unit: x.unit == null ? (nm ? nm.price : 0) : Number(x.unit), qty: Number(x.qty) || 0, from: 'saved', sups: [], invs: [] });
+    });
+  }
+  return { items: items, permits: permits, savedAt: saved && saved.found ? saved.savedAt : '' };
+}
+/* What the crew may see of the list: the part, how many, the unit. No cost, supplier or invoice. */
+function jfPublic_(items) {
+  return items.map(function (it) {
+    return { k: it.k, name: jfPlain_(it.name || it.desc), qty: Math.round((Number(it.qty) || 0) * 1000) / 1000, uom: it.uom || '', from: it.from };
+  });
+}
+/* A part's name for people: the price list's own name without the nickname in brackets, or the supplier's
+ * shouting turned into a sentence. */
+var JF_KEEP_ = { GFCI: 1, AFCI: 1, EMT: 1, PVC: 1, LED: 1, TECK: 1, NMD90: 1, NMWU: 1, ACWU90: 1, ACWU: 1, RWU90: 1, USB: 1, AC90: 1, CSA: 1, BX: 1 };
+function jfPlain_(s) {
+  s = String(s || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  if (s && s === s.toUpperCase() && /[A-Z]{3}/.test(s))           // the supplier's shouting: words to lower case, trade names kept
+    s = s.split(' ').map(function (w) { return (/^[A-Z]{4,}$/.test(w) && !JF_KEEP_[w]) ? w.toLowerCase() : w; }).join(' ');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+}
+
+/* ---------------- the materials line ---------------- */
+var JF_NOUNS_ = ['box','breaker','receptacle','switch','connector','plate','cover','fixture','light','lamp','bulb','fitting','coupling','clamp',
+  'fuse','plug','cord','bushing','locknut','elbow','body','ring','rod','panel','disconnect','timer','sensor','detector','alarm','fan','heater',
+  'outlet','adapter','adaptor','bracket','hanger','cap','lug','terminal','block','relay','contactor','transformer','driver','ballast','tube',
+  'pot','strip','channel','hub','nipple','reducer','gland','enclosure','socket','dimmer','thermostat','meter','base','post','pole','stake','tie'];
+function jfPlural_(name) {
+  var words = name.split(' ');
+  for (var i = words.length - 1; i >= 0; i--) {
+    var w = words[i], m = /^([A-Za-z]+)([^A-Za-z]*)$/.exec(w); if (!m) continue;
+    var low = m[1].toLowerCase(); if (JF_NOUNS_.indexOf(low) < 0) continue;
+    var pl = /(x|s|ch|sh)$/.test(low) ? m[1] + 'es' : /[^aeiou]y$/.test(low) ? m[1].slice(0, -1) + 'ies' : m[1] + 's';
+    words[i] = pl + m[2]; return words.join(' ');
+  }
+  return name;
+}
+function jfIsMisc_(s) { return /\b(tape|wire ?nuts?|marrettes?|staples?|straps?|screws?|anchors?|sealant|silicone|cement|lube|lubricant|zip ?ties?|cable ties?|wire ties?|tie wraps?)\b/i.test(s); }
+var JF_FITTING_ = /\b(box|boxes|fitting|connector|coupling|ring|bushing|locknut|clamp|elbow|gland|hub|nipple|reducer|bracket|hanger|strap|cover)s?\b/i;
+function jfByLength_(uom, s) {
+  var u = String(uom || '').trim();
+  if (/^(m|ft|lf|feet|foot|metres?|meters?|rolls?|coils?|spools?)$/i.test(u)) return true;
+  if (u) return false;                                              // counted (ea, pkg ...): the noun takes its plural
+  return /\b(cable|wire|conduit|teck|nmd90|nmwu|acwu|emt|loomex|romex)\b/i.test(s) && !JF_FITTING_.test(s);
+}
+function jfRank_(s) {
+  if (/\b(panel|load ?cent(re|er)|breaker|disconnect|meter|main|service|transformer)\b/i.test(s)) return 0;
+  if (/\b(box|boxes|fitting|connector|coupling|ring|bushing|locknut|clamp|elbow|gland|hub|nipple|reducer|bracket|hanger)s?\b/i.test(s)) return 2;   // a cable connector is a fitting
+  if (/\b(cable|wire|conduit|teck|nmd90|nmwu|acwu|emt|pvc|loomex|romex)\b/i.test(s)) return 1;
+  if (/\b(receptacle|switch|gfci|dimmer|plug|plate|cover|outlet|timer|thermostat)\b/i.test(s)) return 3;
+  if (/\b(light|fixture|lamp|fan|heater|detector|alarm|pot|wafer|bulb)\b/i.test(s)) return 4;
+  return 3;
+}
+/* The one Materials line's words: item names only, plural when more than one, no counts or lengths, the
+ * shelf bits as "Misc." last, "electrical permit" before it. */
+function jfSummary_(billed, hasPermit) {
+  var seen = {}, out = [], misc = false;
+  billed.forEach(function (it) {
+    var nm = jfPlain_(it.name || it.desc).replace(/,/g, ' ').replace(/\s+/g, ' ').trim(); if (!nm) return;
+    if (jfIsMisc_(nm)) { misc = true; return; }
+    if (Number(it.qty) > 1 && !jfByLength_(it.uom, nm)) nm = jfPlural_(nm);
+    var low = nm.toLowerCase(); if (seen[low]) return; seen[low] = 1;
+    out.push({ s: /^[A-Z][a-z]/.test(nm) ? nm.charAt(0).toLowerCase() + nm.slice(1) : nm, r: jfRank_(nm), i: out.length });   // capital only at the start of the line
+  });
+  out.sort(function (a, b) { return a.r - b.r || a.i - b.i; });
+  var parts = out.map(function (o) { return o.s; });
+  if (hasPermit) parts.push('electrical permit');
+  if (misc) parts.push('Misc.');
+  var s = parts.join(', ');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+}
+function jfMaterials_(items, permits) {
+  var billed = items.filter(function (it) { return Number(it.qty) > 0; }), cost = 0;
+  billed.forEach(function (it) { cost += (Number(it.unit) || 0) * Number(it.qty); });
+  cost = jfR2_(cost);
+  var permit = jfR2_(permits.reduce(function (a, p) { return a + (Number(p.cost) || 0); }, 0));
+  var tier = moneyTier_(cost), price = billed.length ? jfR2_(cost * (1 + tier)) : 0;
+  return { billed: billed, cost: cost, tier: tier, pct: Math.round(tier * 100), partsPrice: price, permit: permit,
+           line: jfR2_(price + permit), desc: (billed.length || permits.length) ? jfSummary_(billed, permits.length > 0) : '' };
+}
+
+/* ---------------- the labour lines ---------------- */
+function jfRound_(h) { return Math.floor((Number(h) || 0) * 2 + 0.5 + 1e-9) / 2; }
+function jfNotes_(list) {
+  var seen = {}, out = [];
+  list.forEach(function (n) {
+    String(n || '').split(/[\n;]+/).forEach(function (t) {
+      t = t.replace(/\b[RCI]\s?-?\d{5}\b/gi, '').replace(/\s+/g, ' ').replace(/^[\s,.-]+|[\s,.-]+$/g, '').trim();
+      if (!t || seen[t.toLowerCase()]) return; seen[t.toLowerCase()] = 1; out.push(t);
+    });
+  });
+  var s = out.map(function (t) { return t.charAt(0).toUpperCase() + t.slice(1); }).join('. ');
+  return s;
+}
+function jfHours_(po, job) {
+  var sys = jfSys_(), hf = jfHoursOnFile_(po, job), emps = {};
+  listEmployees_(sys).employees.forEach(function (e) { emps[lc_(e.email)] = e; });
+  var people = {}, order = [], said = [];
+  (hf.entries || []).slice().reverse().forEach(function (e) {           // oldest first, for the description
+    if (e.open) return;
+    if (JF_.NOT_PRO[lc_(e.company)]) return;
+    var em = lc_(e.email), p = people[em];
+    if (!p) { var emp = emps[em] || {}; p = people[em] = { email: em, name: emp.name || e.name || em, rate: Number(emp.permissions && emp.permissions.chargeRate) || 0,
+                                                            raw: 0, pending: 0, notes: [] }; order.push(em); }
+    p.raw += Number(e.hours) || 0; if (e.status === 'pending') p.pending += Number(e.hours) || 0;
+    if (e.notes) { p.notes.push(e.notes); said.push({ em: em, n: e.notes }); }
+  });
+  var j = { hours: 0, notes: [], names: [] }, a = { hours: 0, notes: [], names: [] }, unknown = [], pending = 0, ppl = [], billed = {};
+  order.forEach(function (em) {
+    var p = people[em]; p.rounded = jfRound_(p.raw); pending += p.pending;
+    ppl.push({ name: p.name, raw: jfR2_(p.raw), rounded: p.rounded, pending: jfR2_(p.pending), rate: p.rate });
+    if (!(p.rounded > 0)) return;
+    var t = p.rate === JF_.RATE_J ? j : p.rate === JF_.RATE_A ? a : null;
+    if (!t) { unknown.push(p.name + (p.rate ? ' ($' + p.rate + '/h)' : ' (no charged rate)')); return; }
+    t.hours += p.rounded; t.notes = t.notes.concat(p.notes); t.names.push(p.name); billed[em] = 1;
+  });
+  // The customer reads ONE description of the work: what everyone billed wrote, oldest first. The journeyman
+  // line carries it when he wrote something himself and his hours are all on the record; a journeyman line
+  // raised to the apprentice's hours, or one whose man wrote nothing, is left blank and the apprentice line
+  // carries the words ("say so, so Paul can choose the wording for both").
+  var shared = jfNotes_(said.filter(function (x) { return billed[x.em]; }).map(function (x) { return x.n; }));
+  var topped = 0, jDesc = jfNotes_(j.notes) ? shared : '';
+  if (a.hours > j.hours) { topped = a.hours - j.hours; j.hours = a.hours; jDesc = ''; }        // the apprentice never works alone
+  var lines = [];
+  if (j.hours > 0) lines.push({ role: 'journeyman', item: JF_.ITEM_J, rate: JF_.RATE_J, qty: j.hours, desc: jDesc });
+  if (a.hours > 0) lines.push({ role: 'apprentice', item: JF_.ITEM_A, rate: JF_.RATE_A, qty: a.hours, desc: jDesc || shared });
+  return { lines: lines, open: hf.open || [], pending: jfR2_(pending), people: ppl, unknown: unknown, topped: topped,
+           bare: j.hours > 0 && a.hours > 0 && !jDesc && !!shared };
+}
+
+/* ---------------- the customer in QuickBooks ---------------- */
+function jfNorm_(s) { return lc_(s).replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').replace(/\b(ltd|inc|corp|co|the|limited|incorporated)\b/g, ' ').replace(/\s+/g, ' ').trim(); }
+function jfCustomers_() {
+  var c = null; try { c = CacheService.getScriptCache().get('jfCust'); } catch (e) {}
+  if (c) { try { return JSON.parse(c); } catch (e) {} }
+  var list = [], start = 1;
+  for (var page = 0; page < 5; page++) {
+    var r = qboQuery_('select Id, DisplayName, CompanyName, PrimaryEmailAddr, PrimaryPhone, Active, Balance from Customer startposition ' + start + ' maxresults 1000');
+    var got = r.Customer || [];
+    got.forEach(function (x) { list.push({ id: String(x.Id), name: String(x.DisplayName || ''), company: String(x.CompanyName || ''),
+      email: String((x.PrimaryEmailAddr && x.PrimaryEmailAddr.Address) || ''), phone: String((x.PrimaryPhone && x.PrimaryPhone.FreeFormNumber) || ''),
+      active: x.Active !== false, balance: Number(x.Balance) || 0 }); });
+    if (got.length < 1000) break; start += 1000;
+  }
+  try { CacheService.getScriptCache().put('jfCust', JSON.stringify(list), 300); } catch (e) {}
+  return list;
+}
+/* {id, name, email} for the bill-to, or {ask, choices} when Paul has to pick, or {create: true}. */
+function jfCustomer_(J, answer) {
+  var all = jfCustomers_().filter(function (c) { return c.active && !JF_.NEVER[c.id]; }), byId = {};
+  all.forEach(function (c) { byId[c.id] = c; });
+  var paren = /\(([^)]*)\)/.exec(J.company + ' ' + J.contact), billName = '';
+  if (paren && /invoice to|bill to/i.test(paren[1])) billName = (J.company.indexOf(paren[0]) >= 0 ? J.company : J.contact).replace(paren[0], '').trim();
+  if (answer) {                                                      // Paul picked one (Today, or the earlier build's answer box)
+    var picked = byId[String(answer)] || all.filter(function (c) { return lc_(answer).indexOf(lc_(c.name)) >= 0 && c.name.length > 2; })
+      .sort(function (x, y) { return y.name.length - x.name.length; })[0];
+    if (picked) return picked;
+  }
+  if (billName) { var bn = all.filter(function (c) { return jfNorm_(c.name) === jfNorm_(billName); }); if (bn.length === 1) return bn[0]; }
+  for (var i = 0; i < JF_.ALIAS.length; i++) if (JF_.ALIAS[i][0].test(J.company + ' ' + J.job) && byId[JF_.ALIAS[i][1]]) return byId[JF_.ALIAS[i][1]];
+  var nContact = jfNorm_(J.contact), nCompany = jfNorm_(J.company), em = lc_(J.email), cand = {}, add = function (c) { cand[c.id] = c; };
+  all.forEach(function (c) {
+    var nn = jfNorm_(c.name), nc = jfNorm_(c.company);
+    if (nContact && (nn === nContact)) add(c);
+    if (nCompany && (nn === nCompany || nc === nCompany)) add(c);
+    if (em && lc_(c.email) === em) add(c);
+  });
+  var list = Object.keys(cand).map(function (k) { return cand[k]; });
+  var askAll = JF_.ASK.some(function (re) { return re.test(J.company + ' ' + J.contact) || list.some(function (c) { return re.test(c.name + ' ' + c.company); }); });
+  if (list.length === 1 && !askAll) return list[0];
+  if (!list.length && !askAll) return { create: true };
+  var choices = list.slice(0, 4).map(function (c) { return { id: c.id, name: c.name + (c.company && c.company !== c.name ? ' (' + c.company + ')' : '') }; });
+  if (!choices.length) choices = all.filter(function (c) { return JF_.ASK.some(function (re) { return re.test(c.name + ' ' + c.company) && (re.test(J.company + ' ' + J.contact)); }); })
+    .slice(0, 4).map(function (c) { return { id: c.id, name: c.name }; });
+  return { ask: 'Which QuickBooks customer should this invoice go to?', choices: choices };
+}
+function jfCreateCustomer_(J) {
+  var name = (J.contact || J.company || J.job).replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+  var body = { DisplayName: name.slice(0, 100), Notes: 'Created from PO ' + J.po + ' by the timesheet app (invoice on the spot).' };
+  if (J.company && jfNorm_(J.company) !== jfNorm_(name)) body.CompanyName = J.company.replace(/\s*\([^)]*\)\s*/g, ' ').trim().slice(0, 100);
+  if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(J.email)) body.PrimaryEmailAddr = { Address: J.email };
+  if (J.phone) body.PrimaryPhone = { FreeFormNumber: J.phone.slice(0, 30) };
+  if (J.address) body.BillAddr = { Line1: J.address.slice(0, 500) };
+  var r; try { r = qboApi_('post', 'customer', body); } finally { try { CacheService.getScriptCache().remove('jfCust'); } catch (e) {} }
+  var c = r && r.Customer; if (!c || !c.Id) throw new Error('QuickBooks did not return the new customer.');
+  return { id: String(c.Id), name: String(c.DisplayName || name), email: J.email, created: true };
+}
+
+/* ---------------- the invoice number ---------------- */
+function jfSameJob_(inv, J, custId) {
+  var memo = String((inv.CustomerMemo && inv.CustomerMemo.value) || '') + ' ' + String(inv.PrivateNote || '');
+  if (J.po && memo.toUpperCase().indexOf(J.po.toUpperCase()) >= 0) return true;
+  if (custId && inv.CustomerRef && String(inv.CustomerRef.value) === String(custId)) return true;
+  var words = (J.job + ' ' + J.contact + ' ' + J.company).toLowerCase().match(/[a-z]{3,}/g) || [], stop = { the: 1, and: 1, inc: 1, ltd: 1, company: 1, services: 1, invoice: 1, that: 1, name: 1 };
+  var cn = String((inv.CustomerRef && inv.CustomerRef.name) || '').toLowerCase();
+  return words.some(function (w) { return !stop[w] && new RegExp('\\b' + w + '\\b').test(cn); });
+}
+function jfNumber_(J, custId) {
+  var want = String(J.po || '').replace(/\D/g, '').slice(-3);
+  if (want) {
+    var hit = (qboQuery_("select * from Invoice where DocNumber = '" + want + "'").Invoice || []);
+    if (!hit.length) return { doc: want };
+    var mine = hit.filter(function (inv) { return jfSameJob_(inv, J, custId); });
+    if (mine.length) return { existing: mine[0] };
+  }
+  var max = 0, start = 1;
+  for (var page = 0; page < 10; page++) {
+    var got = (qboQuery_('select DocNumber from Invoice startposition ' + start + ' maxresults 1000').Invoice || []);
+    got.forEach(function (i) { var n = Number(String(i.DocNumber || '').replace(/\D/g, '')); if (n > max && n < 100000) max = n; });
+    if (got.length < 1000) break; start += 1000;
+  }
+  return { doc: String(max + 1), drifted: want, why: want ? 'invoice ' + want + ' belongs to another customer' : 'the job number has no digits' };
+}
+
+/* ---------------- what the crew see ---------------- */
+function jfCrew_(r) {
+  var o = { po: r.po, jobSite: r.jobSite, customer: r.customer || '' };
+  ['built', 'already', 'stopped', 'busy', 'off', 'open', 'inv', 'total', 'reason', 'phone', 'email', 'pay', 'at', 'by'].forEach(function (k) { if (r[k] !== undefined) o[k] = r[k]; });
+  if (r.crewReason) o.reason = r.crewReason;                        // a rate or an office error stays with Paul
+  return o;
+}
+function jfMayFinish_(user, po, job) {
+  if (user.role === 'admin') return true;
+  try { return (jfHoursOnFile_(po, job).entries || []).some(function (e) { return lc_(e.email) === lc_(user.email); }); } catch (e) { return false; }
+}
+
+/* action "jobFinishList": the job's parts as the crew may see them, and whether the invoice can be built now. */
+function jobFinishList_(user, p) {
+  JF_HF_ = {};
+  var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
+  if (!po && !job) throw new Error('No job given.');
+  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
+  var J = jfJob_(po, job), out = { po: po, jobSite: job || J.job, customer: J.contact || J.company || J.job, on: jfOn_() };
+  var prev = jfWaitGet_(po, job);
+  if (prev) out.waiting = user.role === 'admin' ? { at: prev.at, by: prev.by, reason: prev.reason, question: prev.question || '', choices: prev.choices || [] }
+                                                : { at: prev.at, reason: prev.crewReason || 'Paul will finish this invoice.' };
+  var done = jfDoneGet_(po, job); if (done) out.done = jfCrew_(done);
+  if (J.qb && !done) out.already = { inv: J.qb };
+  var parts = jfParts_(po, job);
+  out.items = jfPublic_(parts.items); out.permit = parts.permits.length > 0;
+  try { var hf = jfHoursOnFile_(po, job); out.open = (hf.open || []).map(function (o) { return { name: o.name, email: o.email, since: o.since, entryId: o.entryId }; }); } catch (e) { out.open = []; }
+  if (canSeePrices_(user)) out.costs = parts.items.map(function (it) { return { k: it.k, unit: jfR2_(it.unit) }; });
+  return out;
+}
+
+/* action "jobFinish": build the final invoice now. p: { po, jobSite, items:[{k, qty}], added:[{sku, qty}], reqId,
+ * customerId (Paul's pick, admins only) }. Answers what the crew may see; admins also get the figures. */
+function jobFinish_(user, p) {
+  JF_HF_ = {};
+  var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim(), reqId = String(p.reqId || '').slice(0, 60);
+  if (!po && !job) throw new Error('No job given.');
+  if (!jfOn_()) return jfCrew_({ po: po, jobSite: job, off: true, reason: 'Invoices on the spot are switched off. Paul builds this one.' });
+  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
+  var cache = CacheService.getScriptCache();
+  if (reqId) { var was = cache.get('jfReq_' + reqId); if (was) { var w = JSON.parse(was); return user.role === 'admin' ? w : jfCrew_(w); } }
+  var done = jfDoneGet_(po, job);
+  if (done) return user.role === 'admin' ? done : jfCrew_(done);
+  var busyKey = 'jfBusy_' + fdKey_(po, job), mine = false;
+  withLock_(function () { if (!cache.get(busyKey)) { cache.put(busyKey, String(Date.now()), JF_.BUSY_SECS); mine = true; } });
+  if (!mine) return jfCrew_({ po: po, jobSite: job, busy: true, reason: 'The invoice for this job is being built right now. Give it a few seconds.' });
+  var res;
+  try { res = jfBuild_(user, po, job, p); }
+  catch (e) {
+    res = { po: po, jobSite: job, stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice. The office could not build it just now.',
+            reason: 'The invoice was not finished - check QuickBooks before building it again: ' + String(e && e.message || e).slice(0, 300) };
+    try { log_(user, 'jobFinish', job, po, 'FAILED: ' + String(e && e.message || e).slice(0, 300)); } catch (eL) {}
+  } finally { try { cache.remove(busyKey); } catch (e) {} }
+  if (res.stopped && res.forPaul) jfWaitSet_(po, job, user, p, res);
+  if (reqId && (res.built || res.already)) { try { cache.put('jfReq_' + reqId, JSON.stringify(res), JF_.REQ_SECS); } catch (e) {} }
+  try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {}
+  return user.role === 'admin' ? res : jfCrew_(res);
+}
+
+function jfBuild_(user, po, job, p) {
+  var J = jfJob_(po, job), crewName = user.name || user.email;
+  job = job || J.job;
+  var base = { po: po, jobSite: job, customer: J.contact || J.company || job };
+  if (J.qb) return Object.assign(base, { already: true, inv: J.qb, reason: 'This job already has invoice #' + J.qb + ' in QuickBooks. Paul will finish it.' });
+  // 1. hours: nobody still on the clock
+  var H = jfHours_(po, job);
+  if (H.open.length) return Object.assign(base, { stopped: true, open: H.open.map(function (o) { return o.name; }),
+    reason: H.open.map(function (o) { return o.name; }).join(' and ') + (H.open.length > 1 ? ' are' : ' is') + ' still clocked in on this job. Clock out first, then tap Job finished again.' });
+  if (H.unknown.length) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: a billed rate needs setting first.',
+    reason: H.unknown.join(', ') + ' has no billed rate that matches QuickBooks.', question: 'Set a charged rate on Team for ' + H.unknown.join(', ') + ', then tap Build it now.' });
+  // 2. parts: the crew's quantities over the office's own list (costs never come from the phone)
+  var P = jfParts_(po, job), byK = {};
+  P.items.forEach(function (it) { byK[it.k] = it; });
+  if (Array.isArray(p.items)) {
+    var sent = {}; p.items.forEach(function (x) { if (x && byK[x.k]) sent[x.k] = Math.max(0, Number(x.qty) || 0); });
+    P.items.forEach(function (it) { if (sent[it.k] != null) it.qty = sent[it.k]; });
+  }
+  (p.added || []).forEach(function (a) {
+    var sku = String(a && a.sku || '').trim(); if (!sku) return;
+    var row = null; try { matRows_().rows.some(function (r) { if (String(r[M_SKU - 1] || '').trim().toUpperCase() === sku.toUpperCase()) { row = r; return true; } return false; }); } catch (e) {}
+    if (!row) {                                                     // not on the price list: never dropped quietly - Paul prices it
+      P.items.push({ k: 'A:' + sku, sku: sku, desc: String(a.name || sku).slice(0, 200), name: String(a.name || sku).slice(0, 200), uom: String(a.uom || '').slice(0, 20),
+                     unit: 0, qty: Math.max(0, Number(a.qty) || 0), from: 'added', sups: [], invs: [] });
+      return;
+    }
+    P.items.push({ k: 'A:' + sku, sku: sku, desc: String(row[M_DESC - 1] || ''), name: String(row[M_DESC - 1] || ''), uom: String(row[M_UNIT - 1] || ''),
+                   unit: Number(row[M_PRICE - 1]) || 0, qty: Math.max(0, Number(a.qty) || 0), from: 'added', sups: [], invs: [] });
+  });
+  var M = jfMaterials_(P.items, P.permits);
+  var noCost = M.billed.filter(function (it) { return !(Number(it.unit) > 0); });
+  if (noCost.length) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: a part has no price on file yet.',
+    reason: noCost.length + (noCost.length === 1 ? ' part has' : ' parts have') + ' no price on file.',
+    question: 'No price on file for ' + noCost.map(function (it) { return jfPlain_(it.name || it.desc); }).slice(0, 3).join(', ') + '. Add the price on the price list, then tap Build it now.' });
+  if (!H.lines.length && !M.billed.length && !P.permits.length) return Object.assign(base, { stopped: true, reason: 'There are no hours and no parts on this job yet, so there is nothing to bill.' });
+  // 3. the customer
+  var answer = (user.role === 'admin' && p.customerId) ? String(p.customerId) : '';
+  if (!answer) { var ba = null; try { ba = buildAnsGet_(po, job); } catch (e) {} if (ba && ba.a) answer = String(ba.a); }
+  var C = jfCustomer_(J, answer);
+  if (C.ask) return Object.assign(base, { stopped: true, forPaul: true, crewReason: 'Paul will finish this invoice: he picks which QuickBooks customer it goes to.',
+    reason: C.choices.length > 1 ? 'More than one QuickBooks customer could be this job.' : 'This is a customer you always pick yourself.', question: C.ask, choices: C.choices });
+  // 4. the number, and never a second invoice for the job
+  var N = jfNumber_(J, C.create ? '' : C.id);
+  if (N.existing) {
+    try { jobInvoicedCore_({ email: 'system' }, { po: po, jobSite: job, invoiceNo: String(N.existing.DocNumber), draft: true }); } catch (e) {}
+    return Object.assign(base, { already: true, inv: String(N.existing.DocNumber), reason: 'This job already has invoice #' + N.existing.DocNumber + ' in QuickBooks. Paul will finish it.' });
+  }
+  if (C.create) C = jfCreateCustomer_(J);
+  // 5. the invoice
+  var tz = Session.getScriptTimeZone() || 'America/Edmonton', today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  var line = function (item, qty, rate, amount, desc) {
+    var l = { DetailType: 'SalesItemLineDetail', Amount: jfR2_(amount), SalesItemLineDetail: { ItemRef: { value: item }, Qty: qty, UnitPrice: rate, TaxCodeRef: { value: JF_.TAX } } };
+    if (desc) l.Description = String(desc).slice(0, 4000);
+    return l;
+  };
+  var lines = H.lines.map(function (l) { return line(l.item, l.qty, l.rate, l.qty * l.rate, l.desc); });
+  if (M.billed.length || P.permits.length) lines.push(line(JF_.ITEM_MAT, 1, M.line, M.line, M.desc));
+  var flags = [];
+  if (H.pending > 0) flags.push(jfR2_(H.pending) + ' h not approved yet');
+  if (H.topped > 0) flags.push('journeyman raised ' + H.topped + ' h to match the apprentice');
+  if (N.drifted !== undefined && N.why) flags.push('number ' + N.doc + ' (' + N.why + ')');
+  if (C.created) flags.push('new QuickBooks customer ' + C.name);
+  if (H.bare) flags.push('journeyman line left without words - choose the wording for both labour lines');
+  var cust = jfCustomers_().filter(function (c) { return c.id === C.id; })[0] || {};
+  var email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cust.email || '') ? cust.email : (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(J.email) ? J.email : '');
+  if (!email) flags.push('no email for the customer - add it before sending');
+  var body = { CustomerRef: { value: C.id }, DocNumber: N.doc, TxnDate: today, Line: lines, GlobalTaxCalculation: 'TaxExcluded',
+    CustomerMemo: { value: ('Job ' + po + (J.address ? ' - ' + J.address : '')).slice(0, 1000) },
+    PrivateNote: ('Job ' + po + ' - built on the spot from the timesheet app by ' + crewName + ', ' + today + (flags.length ? ' · ' + flags.join(' · ') : '')).slice(0, 4000) };
+  if (email) body.BillEmail = { Address: email };
+  var made = qboApi_('post', 'invoice', body), inv = made && made.Invoice;
+  if (!inv || !inv.Id) throw new Error('QuickBooks did not return the new invoice.');
+  // 6. read it back (never trust the write's own answer) and check it. From here on the invoice is real:
+  //    nothing below may throw, or the crew would be told it was not built.
+  var checks = [], back = inv;
+  try { back = (qboQuery_("select * from Invoice where Id = '" + inv.Id + "'").Invoice || [])[0] || inv; } catch (eB) { checks.push('could not read it back from QuickBooks'); }
+  var sub = jfR2_(lines.reduce(function (a, l) { return a + l.Amount; }, 0)), total = Number(back.TotalAmt) || 0, gst = back.TxnTaxDetail ? Number(back.TxnTaxDetail.TotalTax) || 0 : 0;
+  if (String(back.EmailStatus || 'NotSet') !== 'NotSet') checks.push('it reads ' + back.EmailStatus);
+  if (Math.abs((total - gst) - sub) > 0.011) checks.push('QuickBooks subtotal ' + jfR2_(total - gst) + ' vs ' + sub);
+  if (Math.abs(gst - jfR2_(sub * 0.05)) > 0.05) checks.push('GST ' + gst + ' vs ' + jfR2_(sub * 0.05));
+  // 7. on the record: the PO Log number, the Final drafts row Today reads, the breakdown, QuickBooks' copy
+  var note = 'Built on the spot by ' + crewName + (flags.length ? ' · ' + flags.join(' · ') : '') + (checks.length ? ' · CHECK: ' + checks.join('; ') : '');
+  var fdRow = null;
+  try {
+    withLock_(function () {
+      var sh = fdTab_();
+      sh.appendRow([Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm'), po, txt_(job), txt_(String(back.DocNumber || N.doc)), 'built', M.cost, M.billed.length ? M.pct : '',
+        M.line || '', jfR2_(total - gst), gst, total, today, note, txt_(String(p.reqId || ''))]);
+      fdRow = sh.getLastRow();
+    });
+  } catch (e) {}
+  try { jobInvoicedCore_({ email: 'system' }, { po: po, jobSite: job, invoiceNo: String(back.DocNumber || N.doc), draft: true }); } catch (e) {}
+  try { if (M.billed.length || P.permits.length) materialsInvoicedSave_(user, po, job, M.billed.map(function (it) {
+          return { sku: it.sku, desc: jfPlain_(it.name || it.desc), qty: it.qty, unit: jfR2_(it.unit), uom: it.uom, supplier: (it.sups || []).join(', '), invoice: (it.invs || []).join(', ') }; })
+        .concat(P.permits.map(function (pm) { return { sku: PERMIT_SKU_, desc: pm.desc || 'Electrical permit', qty: 1, unit: pm.cost, uom: 'ea', supplier: pm.supplier, invoice: pm.invoice }; }))); } catch (e) {}
+  try { qbInvoicesPost_({ email: 'system' }, { invoices: [back], by: 'invoice on the spot' }); } catch (e) {}
+  try { buildAnsDrop_(po, job); } catch (e) {}
+  jfWaitDrop_(po, job);
+  try { log_(user, 'jobFinish', job, po, 'invoice #' + (back.DocNumber || N.doc) + ' built on the spot, $' + total.toFixed(2) + ' with GST' + (flags.length ? ' · ' + flags.join(' · ') : '') + (checks.length ? ' · CHECK: ' + checks.join('; ') : '')); } catch (eL) {}
+  var pay = { etransfer: JF_.ETRANSFER_DEFAULT, card: JF_.CARD_DEFAULT }; try { pay = jfPay_(); } catch (eP) {}
+  var res = Object.assign(base, { built: true, inv: String(back.DocNumber || N.doc), total: jfR2_(total), customer: C.name || base.customer,
+    phone: J.phone || cust.phone || '', email: email, at: new Date().toISOString(), by: crewName,
+    pay: { etransfer: pay.etransfer, card: pay.card },
+    // admins only (jfCrew_ drops these): the figures behind it
+    sub: jfR2_(total - gst), gst: gst, labour: H.lines, people: H.people, partsCost: M.cost, pct: M.pct, materials: M.line, permit: M.permit,
+    materialsDesc: M.desc, flags: flags, checks: checks, customerId: C.id, created: !!C.created, qbId: String(back.Id || inv.Id || '') });
+  jfDoneSet_(po, job, res);
+  return res;
+}
+
+/* ---------------- kept between taps ---------------- */
+function jfDoneGet_(po, job) { try { var v = PropertiesService.getScriptProperties().getProperty('jfDone_' + fdKey_(po, job)); var o = v ? JSON.parse(v) : null;
+  if (o && Date.now() - new Date(o.at).getTime() > 7 * 86400000) { PropertiesService.getScriptProperties().deleteProperty('jfDone_' + fdKey_(po, job)); return null; } return o; } catch (e) { return null; } }
+function jfDoneSet_(po, job, res) { try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(jfCrew_(res))); } catch (e) {} }
+function jfWaitGet_(po, job) { try { var v = PropertiesService.getScriptProperties().getProperty(jfKey_(po, job)); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
+function jfWaitDrop_(po, job) { try { PropertiesService.getScriptProperties().deleteProperty(jfKey_(po, job)); } catch (e) {} }
+function jfWaitSet_(po, job, user, p, res) {
+  try {
+    var o = { at: new Date().toISOString(), po: po, jobSite: job || res.jobSite, by: user.name || user.email, byEmail: user.email,
+      items: (p.items || []).slice(0, 300), added: (p.added || []).slice(0, 100), reason: res.reason, question: res.question || '', choices: res.choices || [],
+      crewReason: 'Paul will finish this invoice.' };
+    PropertiesService.getScriptProperties().setProperty(jfKey_(po, job), JSON.stringify(o).slice(0, 8500));
+  } catch (e) {}
+}
+/* For Today: the on-the-spot invoices waiting for Paul (a customer to pick, a rate or a price to set). */
+function jfWaiting_() {
+  var props = PropertiesService.getScriptProperties().getProperties(), out = [];
+  Object.keys(props).forEach(function (k) {
+    if (k.indexOf('jf_') !== 0) return;
+    try { var o = JSON.parse(props[k]); if (Date.now() - new Date(o.at).getTime() > JF_.WAIT_DAYS * 86400000) return;
+      out.push({ po: o.po, jobSite: o.jobSite, at: o.at, by: o.by, reason: o.reason, question: o.question, choices: o.choices || [] }); } catch (e) {}
+  });
+  return out.sort(function (a, b) { return a.at < b.at ? 1 : -1; });
+}
+/* action "jobFinishAnswer" (admins): build a stopped one now - with the customer Paul picked, or again after he
+ * set the missing rate or price - from the quantities the crew confirmed. "drop" lets it go (he will invoice it
+ * himself). */
+function jobFinishAnswer_(user, p) {
+  requireAdmin_(user);
+  var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim(), w = jfWaitGet_(po, job);
+  if (p.drop) { jfWaitDrop_(po, job); log_(user, 'jobFinishDrop', job, po, 'left for Paul to invoice himself'); try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {} return { dropped: true }; }
+  if (!w) throw new Error('Nothing is waiting for this job.');
+  return jobFinish_(user, { po: po, jobSite: job || w.jobSite, items: w.items, added: w.added, customerId: p.customerId || '', reqId: 'ans' + Utilities.getUuid().slice(0, 8) });
+}
+/* action "jfSettings" (admins): read, or set, the switch and the pay details the crew show. */
+function jfSettings_(user, p) {
+  requireAdmin_(user);
+  var props = PropertiesService.getScriptProperties(), ch = [];
+  if (p && p.on !== undefined) { props.setProperty(JF_.ON, p.on ? '1' : '0'); ch.push(p.on ? 'switched ON' : 'switched off'); }
+  if (p && p.etransfer !== undefined) {
+    var e = String(p.etransfer || '').trim(); if (e && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) throw new Error('That e-transfer address does not look like an email.');
+    props.setProperty(JF_.ETRANSFER, e || JF_.ETRANSFER_DEFAULT); ch.push('e-transfer ' + (e || JF_.ETRANSFER_DEFAULT));
+  }
+  if (p && p.card !== undefined) {
+    var c = String(p.card || '').trim(); if (c && !/^https:\/\/[^\s]+$/.test(c)) throw new Error('The card payment page must be an https:// link.');
+    props.setProperty(JF_.CARD, c || JF_.CARD_DEFAULT); ch.push('card page set');
+  }
+  if (ch.length) log_(user, 'jfSettings', '', '', ch.join(' · '));
+  var pay = jfPay_();
+  return { on: jfOn_(), etransfer: pay.etransfer, card: pay.card };
+}
