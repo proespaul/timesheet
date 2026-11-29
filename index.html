@@ -524,6 +524,10 @@
   .jfinv{background:linear-gradient(135deg,var(--navy),var(--accent)); color:#fff; border-radius:var(--radius); padding:16px 14px; text-align:center; margin:8px 0}
   .jftotal{font-size:2.6rem; font-weight:800; line-height:1.1; margin:4px 0 2px}
   .jfpay{display:flex; align-items:center; gap:10px; padding:10px 0 2px; border-top:1px solid var(--line); margin-top:8px}
+  .jfhp{padding:9px 0; border-bottom:1px solid var(--line)}
+  .jfhp:last-child{border-bottom:none}
+  .jfhe{display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:.86rem; color:var(--muted); padding:2px 0 2px 10px; border-left:3px solid var(--line); margin-top:4px}
+  .jfhe button{flex:none; padding:4px 10px}
 </style>
 </head>
 <body>
@@ -9314,7 +9318,7 @@ function openEditEntry(k, todayK){
   const own = lc(ref.employeeEmail||S.me.email)===lc(S.me.email);   // v180
   edState={ e, employeeEmail:ref.employeeEmail,
     jobSite:e['Customer/Job Site']||'', poNumber:e['PO#']||'', company:e.Company||'',
-    jobEdited:false, items:[], fromToday, ilBack:!!ref.ilBack, own, ahead: own && aheadShift_(e, ref) };   // v179 - ilBack: opened from the parts list's Hours on file
+    jobEdited:false, items:[], fromToday, ilBack:!!ref.ilBack, jfBack:!!ref.jfBack, own, ahead: own && aheadShift_(e, ref) };   // v179 - ilBack: opened from the parts list's Hours on file; v186 - jfBack: from Job finished
   loadMaterials();
   jpLoad(edState.poNumber, edState.jobSite||edState.company, true);   // v76 - this job's own PO parts
   custHydrateSync_();   // v75
@@ -9464,7 +9468,7 @@ function edJobHeader(){ const s=edState; if(!s) return;
   if(p) p.textContent=s.poNumber?('PO '+s.poNumber):''; }
 function edUpdateMats(){ mdPaint_(); }
 
-function edCancel_(){ const back=!!(edState&&edState.ilBack); edState=null; closeSheet(); if(back&&invList) setTimeout(()=>invReopen_(),0); }   // v179
+function edCancel_(){ const back=!!(edState&&edState.ilBack), jb=!!(edState&&edState.jfBack); edState=null; closeSheet(); if(back&&invList) setTimeout(()=>invReopen_(),0); if(jb&&jf) setTimeout(()=>jfReopen_(),0); }   // v179, v186
 async function submitEdit(){
   const st=edState; if(!st) return;
   const e=st.e;
@@ -9500,6 +9504,7 @@ async function submitEdit(){
       S.entries[i]={ ...S.entries[i], ClockIn:p.clockIn, ClockOut:p.clockOut, Notes:p.notes, Hours:net, 'Gross Hours':Math.round(g*100)/100, 'Break Hrs':Math.round(p.breakMin/60*100)/100||'' };
       if (!st.fromToday) render(); } }
   if (st.ilBack && invList) setTimeout(()=>invReopen_(true), 0);   // v179 - back to the parts list; its hours re-read once saved
+  if (st.jfBack && jf) setTimeout(()=>jfReopen_(), 0);             // v186 - back to Job finished
   /* v118 - a fix from Needs you leaves the list at the tap; it comes back if the office says no. */
   const ft=st.fromToday, snapT=(ft&&S.today)?JSON.parse(JSON.stringify(S.today)):null;
   if (ft && S.today && Array.isArray(S.today.items)){
@@ -9533,6 +9538,7 @@ async function submitEdit(){
   refresh(true);
   if (canApprove()) loadApprovals();               // v56 — an edited pending entry shows its new hours
   if (st.ilBack && invList) invHoursAsk_();         // v179
+  if (st.jfBack && jf) jfHoursRefresh_();           // v186 - Job finished reads the hours again
 }
 
 /* ---- Media upload ---- */
@@ -11653,7 +11659,66 @@ function jfTake_(j, L){
   else if(!L.on){ j.res={ off:true, reason:'Invoices on the spot are switched off. Paul builds this one.' }; j.stage='result'; }
   else if(L.already){ j.res={ already:true, inv:L.already.inv, reason:'This job already has invoice #'+L.already.inv+' in QuickBooks. Paul will finish it.' }; j.stage='result'; }
   else { j.items=(L.items||[]).map(x=>Object.assign({}, x)); j.added=[]; j.costs={}; (L.costs||[]).forEach(c=>{ j.costs[c.k]=c.unit; });
+    const w=L.waiting;   // v186 - Paul opens a waiting one with the quantities the crew confirmed
+    if(w && Array.isArray(w.items) && w.items.length){ const q={}; w.items.forEach(x=>{ if(x&&x.k!=null) q[x.k]=Number(x.qty)||0; }); j.items.forEach(it=>{ if(q[it.k]!=null) it.qty=q[it.k]; }); }
+    if(w && Array.isArray(w.added)) j.added=w.added.filter(a=>a&&a.sku).map(a=>({ sku:a.sku, name:a.name||a.sku, uom:a.uom||'', qty:Number(a.qty)||0 }));
     j.stage='parts'; j.reqId=j.reqId||('jf'+Date.now().toString(36)+Math.random().toString(36).slice(2,7)); }
+}
+/* v186 - THE HOURS, CHECKED WITH THE PARTS (Paul, 28 Nov: "for instant invoices, crew should be able to see and double
+   check their hours along with the materials"; and "take off the rule of matching the hours" - each person is billed
+   their own time). Everyone's hours on the job as they go on the invoice, never a rate or a dollar; your own shifts
+   (everyone's, for Paul) with Fix, which opens Edit entry and comes back here; Hours look wrong? sends it to Paul. */
+function jfHoursHtml_(j){
+  const H=(j.list||{}).hours;
+  if(!H) return '<p class="small muted" style="margin:10px 0">The hours could not be read.</p>';
+  if(j.hoursBusy) return '<p class="small muted" style="margin:10px 0"><span class="spin" style="width:14px;height:14px;border-width:2px"></span> Reading the hours again…</p>';
+  if(!(H.people||[]).length) return '<p class="small muted" style="margin:10px 0">No hours on this job yet.</p>';
+  const admin=!!(S.me && S.me.role==='admin');
+  return H.people.map((p,pi)=>`<div class="jfhp">
+      <div class="row between" style="align-items:baseline;gap:8px">
+        <div style="min-width:0"><b>${esc(p.name)}</b>${p.me?' <span class="small muted">(you)</span>':''}${p.role?` <span class="small muted">· ${esc(p.role)}</span>`:''}</div>
+        <div style="flex:none;font-weight:800;font-size:1.05rem">${esc(jfNum_(p.billed))} h</div></div>
+      <div class="small muted">${p.billed!==p.raw?`${esc(jfNum_(p.raw))} h on the clock, rounded to ${esc(jfNum_(p.billed))} h`:`${esc(jfNum_(p.raw))} h on the clock`}${p.pending?` · <span style="color:var(--warn)">${esc(jfNum_(p.pending))} h waiting for approval</span>`:''}</div>
+      ${(p.shifts||[]).map((sh,si)=>`<div class="jfhe"><span>${esc(fmtDay(sh.in||sh.date))} · ${esc(fmtTime(sh.in))}–${esc(fmtTime(sh.out))} · ${esc(jfNum_(sh.hours))} h${sh.status==='pending'?' · waiting':''}</span>
+        ${(p.me||admin)?`<button class="ghost" onclick="jfHoursFix_(${pi},${si})">Fix</button>`:''}</div>`).join('')}
+    </div>`).join('')+
+    ((H.lines||[]).length?`<div class="small" style="padding:8px 0;border-top:1px solid var(--line)"><b>On the invoice:</b> ${H.lines.map(l=>esc(l.role)+' '+esc(jfNum_(l.qty))+' h').join(' · ')}</div>`:'');
+}
+function jfHoldHtml_(j){
+  if(S.me && S.me.role==='admin') return '';   // Paul fixes them himself
+  return `<button class="ghost" style="padding:6px 2px" onclick="jfHoldOpen_()">Hours look wrong? Send it to Paul</button>
+    <div id="jfHoldBox" class="hidden" style="margin:4px 0 6px">
+      <textarea id="jfHoldNote" rows="2" placeholder="What looks wrong? e.g. I forgot to clock out on Tuesday"></textarea>
+      <button class="secondary" style="width:100%" onclick="jfHold_()">Send to Paul — he fixes the hours and builds it</button>
+    </div>`;
+}
+function jfHoldOpen_(){ const b=document.getElementById('jfHoldBox'); if(b){ b.classList.toggle('hidden'); const t=document.getElementById('jfHoldNote'); if(t && !b.classList.contains('hidden')) t.focus(); } }
+async function jfHold_(){
+  const j=jf; if(!j||j.stage!=='parts') return;
+  if(!S.online) return toast('Needs a connection.');
+  const note=val('jfHoldNote').trim();
+  if(note.length<3) return toast('Say what looks wrong, so Paul knows what to fix.');
+  const items=j.items.map(it=>({ k:it.k, qty:Number(it.qty)||0 })), added=j.added.filter(a=>Number(a.qty)>0).map(a=>({ sku:a.sku, qty:Number(a.qty)||0, name:a.name, uom:a.uom }));
+  j.stage='build'; jfPaint_();
+  try{ const r=await api('jobFinishHold',{ po:j.po, jobSite:j.jobSite, note, items, added },{timeout:90000}); if(jf!==j) return; j.res=r; j.stage='result'; }
+  catch(e){ if(jf!==j) return; j.stage='parts'; toast(e.message, 6000); }
+  jfPaint_();
+}
+function jfHoursFix_(pi, si){
+  const j=jf, H=j&&j.list&&j.list.hours, p=H&&H.people[pi], sh=p&&(p.shifts||[])[si]; if(!sh) return;
+  const e={ EntryID:sh.id, ClockIn:sh.in||'', ClockOut:sh.out||'', 'Break Hrs':sh.breakHrs||0, Notes:sh.notes||'', Status:sh.status||'',
+    Company:sh.company||'', 'Customer/Job Site':sh.jobSite||'', 'PO#':sh.po||'', Date:sh.date||'' };
+  S._navCur=()=>jfReopen_(); navPush();
+  openEditEntry(reg({ e, employeeEmail:p.email, jfBack:true }));
+}
+/* back from Edit entry: the screen as it was left (the quantities kept), the hours read again once saved */
+function jfReopen_(){ if(!jf) return; navSelf(()=>jfReopen_()); jfPaint_(); }
+async function jfHoursRefresh_(){
+  const j=jf; if(!j||!j.list) return;
+  j.hoursBusy=true; const box=document.getElementById('jfHours'); if(box) box.innerHTML=jfHoursHtml_(j);
+  try{ const L=await apiBg('jobFinishList',{ po:j.po, jobSite:j.jobSite }); if(jf!==j) return; if(L){ j.list.hours=L.hours; j.list.open=L.open; } }catch(e){}
+  if(jf!==j) return; j.hoursBusy=false;
+  const b2=document.getElementById('jfHours'); if(b2) b2.innerHTML=jfHoursHtml_(j);
 }
 function jfPaint_(){
   const j=jf; if(!j) return;
@@ -11683,13 +11748,17 @@ function jfPartsHtml_(j){
     ${mine?`<div class="banner ot" style="margin:6px 0">⏱ You're still clocked in on this job. Clock out first.</div>`:''}
     ${others.length?`<div class="banner ot" style="margin:6px 0">⏱ ${esc(others.map(o=>o.name).join(' and '))} ${others.length>1?'are':'is'} still clocked in on this job — they clock out first, then build it.</div>`:''}
     ${j.partsLate?`<div class="banner offline" style="margin:6px 0">📶 The parts you logged are still on their way to the office. If one is missing below, add it.</div>`:''}
-    <h3 style="margin:8px 0 2px">Check the parts used</h3>
+    <h3 style="margin:8px 0 2px">1. Check the hours</h3>
+    <p class="small muted" style="margin-top:0">Everyone's time on this job, rounded to the half hour, as it goes on the invoice.</p>
+    <div class="card" id="jfHours" style="margin:6px 0;padding:2px 12px">${jfHoursHtml_(j)}</div>
+    ${jfHoldHtml_(j)}
+    <h3 style="margin:14px 0 2px">2. Check the parts used</h3>
     <p class="small muted" style="margin-top:0">Fix any number that's wrong. Set 0 for a part that wasn't used.</p>
     <div class="card" style="margin:6px 0;padding:4px 12px">${rows||'<p class="small muted" style="margin:10px 0">No parts on this job yet.</p>'}<div id="jfAdded">${jfAddedHtml_(j)}</div></div>
     <div id="jfAddBox" class="${j.adding?'':'hidden'}"><input id="jfAddQ" placeholder="Search the price list…" autocomplete="off" oninput="jfAddSearch_(this.value)"><div id="jfAddRes"></div></div>
     <button class="secondary ${j.adding?'hidden':''}" id="jfAddBtn" style="width:100%;margin-top:6px" onclick="jfAddOpen_()">➕ Add a part</button>
     <div id="jfSum" class="small muted" style="margin-top:8px"></div>
-    <p class="small muted" style="margin:10px 0 6px">Everyone's hours on this job go on it, rounded to the half hour. Nothing is sent to the customer — you show them the total.</p>
+    <p class="small muted" style="margin:10px 0 6px">Hours and parts right? Build it. Nothing is sent to the customer — you show them the total.</p>
     <button id="jfGo" class="jfgo" style="width:100%" onclick="jfBuildGo_()">🧾 Build the invoice</button>
     <button class="ghost" style="width:100%;margin-top:4px" onclick="closeSheet()">Not now</button>`;
 }
@@ -11879,6 +11948,7 @@ function openTodaySpot(k){
     <p class="small muted" style="margin-top:-4px">${esc(w.po||'')}${w.by?' · '+esc(w.by)+' tapped Job finished':''} ${esc(fmtDay(w.at))} at ${esc(fmtTime(w.at))}</p>
     <p>${esc(w.reason||'')}</p>
     ${jfAskHtml_(k, w)}
+    <button class="secondary" style="width:100%;margin-top:8px" onclick="jfOpenK_('${reg({ po:w.po||'', jobSite:w.jobSite||'' })}')">🕒 Check the hours and parts</button>
     <button class="secondary" style="width:100%;margin-top:8px" onclick="jfDrop_('${k}',this)">I'll invoice it myself</button>
     <button class="ghost" style="width:100%;margin-top:2px" onclick="closeSheet()">Close</button>`);
 }

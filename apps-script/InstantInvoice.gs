@@ -11,8 +11,9 @@
  *
  * The invoice is built the way the two invoice routines build it, in one go:
  *   labour   one line per role: journeyman (item 23, $105), apprentice (item 85, $50); each person's job
- *            hours rounded to the half hour (.25/.75 up); the journeyman raised to the apprentice's hours
- *            (and then left without a description); the apprentice line carries the journeyman's words.
+ *            hours rounded to the half hour (.25/.75 up), as recorded - the journeyman is NOT raised to the
+ *            apprentice's hours any more (Paul, 28 Nov: "take off the rule of matching the hours"); the
+ *            apprentice line carries the journeyman's words. The crew see and check the hours with the parts.
  *   parts    the job's supplier receipts (Job POs) and parts logged off the shelf, at the crew's confirmed
  *            quantities, at cost; ONE Materials line (item 3) at cost x the tier on the total parts cost
  *            (43 / 36 / 30 / 20 %), the permit fee inside it AT COST, described in plain words, no counts.
@@ -336,30 +337,31 @@ function jfHours_(po, job) {
     if (JF_.NOT_PRO[lc_(e.company)]) return;
     var em = lc_(e.email), p = people[em];
     if (!p) { var emp = emps[em] || {}; p = people[em] = { email: em, name: emp.name || e.name || em, rate: Number(emp.permissions && emp.permissions.chargeRate) || 0,
-                                                            raw: 0, pending: 0, notes: [] }; order.push(em); }
+                                                            raw: 0, pending: 0, notes: [], shifts: [] }; order.push(em); }
     p.raw += Number(e.hours) || 0; if (e.status === 'pending') p.pending += Number(e.hours) || 0;
+    p.shifts.push({ id: e.id, date: e.date, in: e.in, out: e.out, hours: Number(e.hours) || 0, status: e.status, breakHrs: e.breakHrs || 0,
+                    notes: e.notes || '', company: e.company || '', jobSite: e.jobSite || '', po: e.po || '' });
     if (e.notes) { p.notes.push(e.notes); said.push({ em: em, n: e.notes }); }
   });
   var j = { hours: 0, notes: [], names: [] }, a = { hours: 0, notes: [], names: [] }, unknown = [], pending = 0, ppl = [], billed = {};
   order.forEach(function (em) {
     var p = people[em]; p.rounded = jfRound_(p.raw); pending += p.pending;
-    ppl.push({ name: p.name, raw: jfR2_(p.raw), rounded: p.rounded, pending: jfR2_(p.pending), rate: p.rate });
+    ppl.push({ name: p.name, email: p.email, raw: jfR2_(p.raw), rounded: p.rounded, pending: jfR2_(p.pending), rate: p.rate, shifts: p.shifts });
     if (!(p.rounded > 0)) return;
     var t = p.rate === JF_.RATE_J ? j : p.rate === JF_.RATE_A ? a : null;
     if (!t) { unknown.push(p.name + (p.rate ? ' ($' + p.rate + '/h)' : ' (no charged rate)')); return; }
     t.hours += p.rounded; t.notes = t.notes.concat(p.notes); t.names.push(p.name); billed[em] = 1;
   });
   // The customer reads ONE description of the work: what everyone billed wrote, oldest first. The journeyman
-  // line carries it when he wrote something himself and his hours are all on the record; a journeyman line
-  // raised to the apprentice's hours, or one whose man wrote nothing, is left blank and the apprentice line
-  // carries the words ("say so, so Paul can choose the wording for both").
+  // line carries it when he wrote something himself; when only the apprentice did, the journeyman line is left
+  // blank and the apprentice line carries the words ("say so, so Paul can choose the wording for both").
+  // v155 - each role is billed the hours on its own record: no raising the journeyman to the apprentice.
   var shared = jfNotes_(said.filter(function (x) { return billed[x.em]; }).map(function (x) { return x.n; }));
-  var topped = 0, jDesc = jfNotes_(j.notes) ? shared : '';
-  if (a.hours > j.hours) { topped = a.hours - j.hours; j.hours = a.hours; jDesc = ''; }        // the apprentice never works alone
+  var jDesc = jfNotes_(j.notes) ? shared : '';
   var lines = [];
   if (j.hours > 0) lines.push({ role: 'journeyman', item: JF_.ITEM_J, rate: JF_.RATE_J, qty: j.hours, desc: jDesc });
   if (a.hours > 0) lines.push({ role: 'apprentice', item: JF_.ITEM_A, rate: JF_.RATE_A, qty: a.hours, desc: jDesc || shared });
-  return { lines: lines, open: hf.open || [], pending: jfR2_(pending), people: ppl, unknown: unknown, topped: topped,
+  return { lines: lines, open: hf.open || [], pending: jfR2_(pending), people: ppl, unknown: unknown,
            bare: j.hours > 0 && a.hours > 0 && !jDesc && !!shared };
 }
 
@@ -467,15 +469,51 @@ function jobFinishList_(user, p) {
   if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
   var J = jfJob_(po, job), out = { po: po, jobSite: job || J.job, customer: J.contact || J.company || J.job, on: jfOn_() };
   var prev = jfWaitGet_(po, job);
-  if (prev) out.waiting = user.role === 'admin' ? { at: prev.at, by: prev.by, reason: prev.reason, question: prev.question || '', choices: prev.choices || [] }
+  if (prev) out.waiting = user.role === 'admin' ? { at: prev.at, by: prev.by, reason: prev.reason, question: prev.question || '', choices: prev.choices || [], items: prev.items || [], added: prev.added || [] }
                                                 : { at: prev.at, reason: prev.crewReason || 'Paul will finish this invoice.' };
   var done = jfDoneGet_(po, job); if (done) out.done = jfCrew_(done);
   if (J.qb && !done) out.already = { inv: J.qb };
   var parts = jfParts_(po, job);
   out.items = jfPublic_(parts.items); out.permit = parts.permits.length > 0;
   try { var hf = jfHoursOnFile_(po, job); out.open = (hf.open || []).map(function (o) { return { name: o.name, email: o.email, since: o.since, entryId: o.entryId }; }); } catch (e) { out.open = []; }
+  try { out.hours = jfHoursView_(user, jfHours_(po, job)); } catch (e) { out.hours = { people: [], lines: [], error: String(e && e.message || e).slice(0, 200) }; }
   if (canSeePrices_(user)) out.costs = parts.items.map(function (it) { return { k: it.k, unit: jfR2_(it.unit) }; });
   return out;
+}
+
+/* v155 - THE HOURS, CHECKED WITH THE PARTS (Paul, 28 Nov: "for instant invoices, crew should be able to see and double
+ * check their hours along with the materials"). Everyone's hours on the job as they go on the invoice (each person
+ * rounded to the half hour, what is still waiting for approval) and the lines per role; the crew get their own
+ * shifts to fix, Paul everyone's. Never a rate or a dollar. */
+function jfHoursView_(user, H) {
+  var admin = user.role === 'admin', me = lc_(user.email);
+  return {
+    people: H.people.map(function (p) {
+      var mine = lc_(p.email) === me;
+      return { name: p.name, email: p.email, me: mine, role: p.rate === JF_.RATE_J ? 'journeyman' : p.rate === JF_.RATE_A ? 'apprentice' : '',
+               raw: p.raw, billed: p.rounded, pending: p.pending, shifts: (mine || admin) ? p.shifts : undefined };
+    }),
+    lines: H.lines.map(function (l) { return { role: l.role, qty: l.qty }; }),
+    noRate: H.unknown.length > 0
+  };
+}
+/* action "jobFinishHold": the crew say the hours need checking. Nothing is built; Paul gets it on Today with their
+ * note and their part quantities, fixes the hours and taps Build it now. */
+function jobFinishHold_(user, p) {
+  JF_HF_ = {};
+  var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
+  if (!po && !job) throw new Error('No job given.');
+  if (!jfOn_()) return jfCrew_({ po: po, jobSite: job, off: true, reason: 'Invoices on the spot are switched off. Paul builds this one.' });
+  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
+  var note = String(p.note || '').replace(/\s+/g, ' ').trim().slice(0, 500), J = jfJob_(po, job);
+  var res = { po: po, jobSite: job || J.job, customer: J.contact || J.company || job, stopped: true, forPaul: true, held: true,
+    crewReason: 'Sent to Paul. He checks the hours and finishes the invoice.',
+    reason: (user.name || user.email) + ' says the hours need checking' + (note ? ': "' + note + '"' : '.'),
+    question: 'Fix the hours on the job, then tap Build it now.' };
+  jfWaitSet_(po, job, user, p, res);
+  try { log_(user, 'jobFinishHold', job, po, 'hours to check' + (note ? ': ' + note : '')); } catch (e) {}
+  try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {}
+  return user.role === 'admin' ? res : jfCrew_(res);
 }
 
 /* action "jobFinish": build the final invoice now. p: { po, jobSite, items:[{k, qty}], added:[{sku, qty}], reqId,
@@ -566,7 +604,6 @@ function jfBuild_(user, po, job, p) {
   if (M.billed.length || P.permits.length) lines.push(line(JF_.ITEM_MAT, 1, M.line, M.line, M.desc));
   var flags = [];
   if (H.pending > 0) flags.push(jfR2_(H.pending) + ' h not approved yet');
-  if (H.topped > 0) flags.push('journeyman raised ' + H.topped + ' h to match the apprentice');
   if (N.drifted !== undefined && N.why) flags.push('number ' + N.doc + ' (' + N.why + ')');
   if (C.created) flags.push('new QuickBooks customer ' + C.name);
   if (toolsOff.length) flags.push('not billed: ' + toolsOff.join(', ') + ' (tool' + (toolsOff.length > 1 ? 's' : '') + ') - add it in QuickBooks if the customer pays for it');
