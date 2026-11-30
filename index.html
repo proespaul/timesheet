@@ -549,6 +549,10 @@ const CONFIG = {
   APPS_SCRIPT_URL:  'https://script.google.com/macros/s/AKfycbxEZMh2MuzbfGFyuiwmJO1KMLffrj4_rWXYW8JXTew61EKsBKZ5SVoN7tlUH9peKq8f/exec',
 };
 const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POST limit
+/* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
+   ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
+   with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
+const APP_V = 192;
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -1479,7 +1483,7 @@ async function apiRaw_(action, payload, timeoutMs){
   // request is replayed by flushQueue rather than lost.
   const ctl = new AbortController();
   const killer = setTimeout(()=>ctl.abort(), timeoutMs || API_TIMEOUT);
-  const body = JSON.stringify({ sessionToken:S.session.token, action, payload: payload||{} });
+  const body = JSON.stringify({ sessionToken:S.session.token, action, payload: payload||{}, appV: APP_V });   // v192 - which copy of the app is asking
   let res;
   try {
     res = await fetch(CONFIG.APPS_SCRIPT_URL, {
@@ -2090,6 +2094,8 @@ async function boot(){
 }
 function applyBootstrap(d){
   S.me = d.me; S.companies = d.companies; S.config = d.config;
+  // v192 - the office takes nothing older than minApp for invoices on the spot: look for the new version now
+  if (d.config && Number(d.config.minApp) > APP_V){ S._oldApp=true; swUpdCheck_(true); } else S._oldApp=false;
   S.entries = d.entries||[]; S.openEntry = d.openEntry||null;
   S.employees = d.employees||[];
   if (d.pendingRequests !== undefined) S.pendingRequests = d.pendingRequests;
@@ -2903,7 +2909,8 @@ function openMore(){
     ${items.map(([id,ic,l])=>`<button class="secondary" style="width:100%;margin-top:8px;text-align:left;font-size:1.05rem;padding:16px"
       onclick="closeSheetDom();go('${id}','replace')">${ic}&nbsp;&nbsp;${l}${S.tab===id?' <span class="small" style="color:var(--accent2)">• current</span>':''}</button>`).join('')}
     ${canPrice()?`<button class="secondary" style="width:100%;margin-top:8px;text-align:left;font-size:1.05rem;padding:16px" onclick="closeSheetDom();openPriceList()">💲&nbsp;&nbsp;Price list</button>`:''}
-    <button class="ghost" style="width:100%;margin-top:10px" onclick="closeSheet()">Close</button>`);
+    <button class="ghost" style="width:100%;margin-top:10px" onclick="closeSheet()">Close</button>
+    <p class="small muted center" style="margin:10px 0 0">App version ${APP_V}${S._updReady?' · an update is ready, it loads by itself':''}</p>`);
 }
 function go(tab, nav){
   if(nav==='replace'){ try{ history.replaceState({tab},''); }catch(e){} }             // from the More menu
@@ -3875,26 +3882,52 @@ function openTodayDraft(k){
   const it=dereg(k); if(!it) return;
   navSelf(()=>openTodayDraft(k));
   const pk=reg({jobSite:it.name, po:it.po, qb:it.qb}), hk=reg({key:it.key, days:14});
-  // v148 (Paul, 19 Nov: "building an invoice draft should not label the job is closed") - the job stays
-  // In progress through both drafts. It reads Invoiced once the invoice has been sent, Closed once paid.
+  /* v192 - AN INVOICE BUILT ON THE SPOT IS THE FINAL ONE (audit 3): the markup is on it, so there is no Build final draft and no
+     initial parts list here (a final draft could only mark it up a second time; the office refuses it too). What the crew
+     texted or emailed the customer from their phone is listed (the office's copy, every word in the Activity Log). Your rule
+     dates an invoice the day it is sent: one built on an earlier day gets Date it today, for right before you send it. */
+  const sp=fdSpot_(it.final), sent=(it.final&&Array.isArray(it.final.sent))?it.final.sent:[];
+  const today=localDateStr(new Date()), dated=it.final&&it.final.invDate?String(it.final.invDate).slice(0,10):'';
+  const dk=reg({ po:it.po, jobSite:it.name, inv:(it.final&&it.final.inv)||it.qb });
   sheet(`<h2>${esc(it.name)}</h2>
     <p class="small muted" style="margin-top:-4px">${esc(it.po)} · invoice #${esc(it.qb)} in QuickBooks · the job is still <b>In progress</b></p>
-    ${it.final
+    ${sp
+      ? `<p>Built on the spot${fdWhen(it.final.at)?' ('+esc(fdWhen(it.final.at))+')':''}, so it is <b>the final invoice already</b>, the markup on it. Check it, then send it from QuickBooks: the job turns <b>Invoiced</b> once it has gone out, and <b>Closed</b> once it is paid.</p>`
+      : it.final
       ? `<p>The <b>final draft is built</b>${fdWhen(it.final.at)?' ('+esc(fdWhen(it.final.at))+')':''}. Send it from QuickBooks when you are ready: the job turns <b>Invoiced</b> once it has gone out, and <b>Closed</b> once it is paid.</p>`
       : `<p>If it is still the initial draft at cost, correct it in QuickBooks, then build the final draft. Nothing is sent to the customer by either. The job turns <b>Invoiced</b> once the invoice has gone out, and <b>Closed</b> once it is paid.</p>`}
-    ${(sp=>sp?`<p class="small" style="margin:4px 0">🏁 ${esc(sp[0])}.</p>${sp.length>1?`<div class="banner offline" style="margin:6px 0">Check before you send it:<br>${sp.slice(1).map(x=>'⚠ '+esc(x)).join('<br>')}</div>`:''}`:'')(fdSpot_(it.final))}
+    ${sp?`<p class="small" style="margin:4px 0">🏁 ${esc(sp[0])}.</p>${sp.length>1?`<div class="banner offline" style="margin:6px 0">Check before you send it:<br>${sp.slice(1).map(x=>'⚠ '+esc(x)).join('<br>')}</div>`:''}`:''}
+    ${sent.length?`<div class="card" style="margin:8px 0;padding:10px 12px"><div class="small muted" style="font-weight:800;letter-spacing:.04em">SENT TO THE CUSTOMER FROM THE CREW'S PHONE</div>
+      ${sent.map(x=>`<div class="small" style="margin-top:4px">📤 ${esc(x.by||'The crew')} ${x.how==='email'?'emailed':'texted'} the breakdown to ${esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}</div>`).join('')}
+      <div class="small muted" style="margin-top:4px">Every word sent is in the Activity Log${sent.some(x=>x.how==='email')?'; the emails also copied admin@proes.ca':''}.</div></div>`:''}
+    ${sp && dated && dated<today?`<div class="card" style="margin:8px 0;padding:10px 12px" data-jfdate="${esc(dk)}"><div class="small">📅 It is dated <b>${esc(tdShort(dated))}</b>, the day it was built. Your rule dates an invoice the day it is sent.</div>
+      <button class="secondary" style="width:100%;margin-top:6px" onclick="jfDateToday_('${dk}',this)">📅 Date it today, ${esc(tdShort(today))} — right before you send it</button></div>`:''}
     ${it.final&&it.final.qbAt&&it.final.total!=null?`<p class="small">Total in QuickBooks <b>$${Number(it.final.total).toLocaleString('en-CA',{minimumFractionDigits:2,maximumFractionDigits:2})}</b> with GST, as QuickBooks had it at ${esc(fdWhen(it.final.qbAt)||it.final.qbAt)}.</p>`:''}
     <p class="small muted" style="margin-top:-4px">QuickBooks is checked at 7 am, noon and 6 pm. Sent it and don't want to wait? Use the button at the bottom.</p>
-    <button ${it.final?'class="secondary" ':''}style="width:100%;margin-top:6px" data-fd="${esc(fdKey(it.po,it.name))}" onclick="reqInvoice('${pk}','final',this)">✅ Build final draft</button>
-    <p class="small muted" data-fdnote="${esc(fdKey(it.po,it.name))}" style="margin:6px 0 0"></p>
+    ${sp?'':`<button ${it.final?'class="secondary" ':''}style="width:100%;margin-top:6px" data-fd="${esc(fdKey(it.po,it.name))}" onclick="reqInvoice('${pk}','final',this)">✅ Build final draft</button>
+    <p class="small muted" data-fdnote="${esc(fdKey(it.po,it.name))}" style="margin:6px 0 0"></p>`}
     ${miQuickBox(pk)}
-    <button class="secondary" style="width:100%;margin-top:6px" onclick="openInvoiceList('${pk}')">🧾 Parts list (initial draft)</button>
+    ${sp?'':`<button class="secondary" style="width:100%;margin-top:6px" onclick="openInvoiceList('${pk}')">🧾 Parts list (initial draft)</button>`}
     <button class="secondary" style="width:100%;margin-top:6px" onclick="openJobAll('${pk}')">📋 Job details</button>
     <button class="secondary" style="width:100%;margin-top:6px" onclick="todayHide('${hk}')">Not yet — hide it for 2 weeks</button>
     <button class="secondary" style="width:100%;margin-top:6px" onclick="jobMarkSent('${reg({jobSite:it.name, po:it.po, qb:it.qb, key:it.key})}',this)">📤 I've sent it — mark the job Invoiced</button>
     <button class="ghost" style="width:100%;margin-top:2px" onclick="closeSheet()">Close</button>`);
-  fdPeek(it.po, it.name);
+  if(!sp) fdPeek(it.po, it.name);
   miQuickLoad(pk);
+}
+/* v192 - dated the day it is sent (Paul's rule, Oct 2026): the office dates it today in QuickBooks and moves the due date with
+   it (refused once QuickBooks says it was sent, or anything is paid on it) */
+async function jfDateToday_(k, btn){
+  const ref=dereg(k); if(!ref) return;
+  if(!S.online) return toast('You need signal for this.');
+  const was=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>';
+  try{
+    const r=await api('jfDateToday',{ po:ref.po, jobSite:ref.jobSite, inv:ref.inv||'' },{timeout:60000});
+    const box=document.querySelector('[data-jfdate="'+k+'"]');
+    if(box) box.innerHTML=`<div class="small" style="color:var(--ok);font-weight:600">✓ Invoice #${esc(r.inv)} is dated ${esc(tdShort(r.date))}${r.due?', due '+esc(tdShort(r.due)):''}. Send it from QuickBooks.</div>`;
+    (((S.today&&S.today.items)||[]).filter(i=>i.kind==='draft' && String(i.po)===String(ref.po))).forEach(i=>{ if(i.final) i.final.invDate=r.date; });
+    toast(r.same?'It is dated today already.':'Invoice #'+r.inv+' is dated today.', 4000);
+  }catch(e){ toast(e.message, 7000); if(btn.isConnected){ btn.disabled=false; btn.textContent=was; } }
 }
 /* v151 (audit of v148) - THE INVOICE HAS GONE OUT, SAID BY HAND. Since v148 a job turns Invoiced only
    when QuickBooks shows the invoice was sent, and that is looked at three times a day - so for hours
@@ -4757,6 +4790,8 @@ async function reqInvoice(pk,stage,btn){
     // did NOT start: until v144 this said "requested" while nothing ever built it, and invoice 195
     // was tapped three times before anyone found nothing had reached QuickBooks.
     if(stage==='final'){
+      // v192 - an invoice built on the spot is final already: the office refuses a second markup (audit 3)
+      if(r && r.refused && r.spot){ btn.textContent='✓ Already final — built on the spot'; btn.disabled=true; toast((r.note||'It is final already')+'.', 8000); return; }
       const ok=!!(r&&r.fired), busy=!!(r&&r.already);
       if(ok || busy){
         // v145 - the button now reports the answer itself (see fdWatch): no more "go and look in QuickBooks".
@@ -11624,9 +11659,9 @@ function openJobFinished(){
     <div style="text-align:left;margin:12px 0">
       <div class="jfstep"><b>1</b><span>Review your day and clock out, like always.</span></div>
       <div class="jfstep"><b>2</b><span>Check the parts you used.</span></div>
-      <div class="jfstep"><b>3</b><span>The invoice is built in QuickBooks (about half a minute). Show the customer the total and how they can pay.</span></div>
+      <div class="jfstep"><b>3</b><span>The invoice is built in QuickBooks (about half a minute). Show the customer what it's for and how they can pay, or text or email it to them.</span></div>
     </div>
-    <p class="small muted">Nothing is sent to the customer from your phone. The office sends the invoice after checking it.</p>
+    <p class="small muted">The office gets a copy of anything you send, checks the invoice and sends it to the customer.</p>
     <div class="row" style="margin-top:14px">
       <button class="secondary grow" onclick="closeSheet()">Not yet</button>
       <button class="grow jfgo" onclick="jfStartReview_()">Yes, it's finished</button>
@@ -11913,7 +11948,7 @@ function jfPartsHtml_(j){
     <button class="secondary ${j.adding?'hidden':''}" id="jfAddBtn" style="width:100%;margin-top:6px" onclick="jfAddOpen_()">➕ Add a part</button>
     <div id="jfSum" class="small muted" style="margin-top:8px"></div>
     ${L.noPo?`<p class="small muted" style="margin:10px 0 6px">Paul invoices this one from the office.</p>
-    <button class="secondary" style="width:100%;margin-top:4px" onclick="closeSheet()">Close</button>`:`<p class="small muted" style="margin:10px 0 6px">${toPaul?'Hours and parts right? Send them to Paul. He builds this invoice, so there is no total to show the customer yet.':(admin?'Hours and parts right? Build it. Nothing is sent to the customer — you send it from QuickBooks once you have checked it.':'Hours and parts right? Build it. Nothing is sent to the customer — you show them the total, and the office sends the invoice.')}</p>
+    <button class="secondary" style="width:100%;margin-top:4px" onclick="closeSheet()">Close</button>`:`<p class="small muted" style="margin:10px 0 6px">${toPaul?'Hours and parts right? Send them to Paul. He builds this invoice, so there is no total to show the customer yet.':(admin?'Hours and parts right? Build it. You can show it to them, or text or email them what it\'s for — you send the invoice from QuickBooks once you have checked it.':'Hours and parts right? Build it. Then show the customer what it\'s for, or text or email it to them — the office gets a copy, checks it and sends the invoice.')}</p>
     <button id="jfGo" class="jfgo" style="width:100%" onclick="jfBuildGo_()">${toPaul?'📨 Send it to Paul':'🧾 Build the invoice'}</button>
     <button class="ghost" style="width:100%;margin-top:4px" onclick="closeSheet()">Not now</button>`}`;
 }
@@ -12043,17 +12078,23 @@ function jfBuiltHtml_(r, admin){
   if(r.voided) return `<div class="center" style="margin:8px 0 4px"><div style="font-size:2.4rem">🧾</div><h3 style="margin:6px 0">Invoice #${esc(r.inv)} was cancelled</h3></div>
     <p>It was voided in QuickBooks. Ask Paul before you take any payment.</p>
     <button style="width:100%;margin-top:8px" onclick="closeSheet()">OK</button>`;
-  // v191 - SHOWN, NEVER SENT (Paul, 29 Nov: "i just want them to be able to show the total to the customer so that they can
-  // pay right away if they want to but the office will send the actual invoice after everything was checked"): no Text it,
-  // no Copy. How to pay is on the screen for the customer to read; the card page opens on this phone if they want it.
+  /* v192 - SHOW, TEXT OR EMAIL THE BREAKDOWN (Paul, 30 Nov: "we can also do it where the crew can show or text/email the
+     customer the breakdown (labor and combined materials with Mark up) final invoice to justify the total. As long as the
+     office gets a copy too and ensure that everything was done properly"). What it is for: the invoice's own lines as
+     QuickBooks has them (labour, ONE materials line with the markup in it, GST, total) - never a cost or the markup. Text it
+     or Email it opens this phone's own texts or email app with the breakdown and how to pay written in; the office is told
+     first (its copy), and the email copies the office. The office still checks it and sends the real invoice. Paul's own
+     figures (cost, markup, his check notes) are folded away under "For you only" (audit 3: they showed under the total). */
   return `<div class="jfinv">
       <div class="small" style="font-weight:800;letter-spacing:.06em;opacity:.85">INVOICE #${esc(r.inv)}</div>
       <div class="jftotal">${fd$(r.total)}</div>
       <div class="small" style="opacity:.9">GST included${r.customer?' · '+esc(r.customer):''}</div>
       ${r.paid?`<div class="jfpaid">✅ Paid</div>`:part?`<div class="small" style="margin-top:6px;font-weight:800">Still owing ${fd$(owe)}</div>`:''}
     </div>
-    ${r.changed?`<p class="small muted" style="margin:6px 0 0">The office changed this invoice after it was built. This is the total now.</p>`:''}
-    <p class="small muted" style="margin:8px 0 0">Show the customer this total. Paul sends them the invoice once he has checked it — nothing is sent from this phone.</p>
+    ${r.changed?`<p class="small muted" style="margin:6px 0 0">The office changed this invoice after it was built. This is the invoice now.</p>`:''}
+    <p class="small muted" style="margin:8px 0 0">${admin?'Show them this, or text or email it to them. You send the invoice from QuickBooks once you have checked it.'
+      :'Show the customer this, or text or email it to them. The office checks it and sends them the invoice.'}</p>
+    ${jfBillHtml_(r)}
     ${r.paid?'':`<div class="card" style="margin:10px 0;padding:12px 14px">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">IF THEY WANT TO PAY NOW</div>
       <div class="jfpay"><div class="grow" style="min-width:0"><div class="small muted">E-transfer to</div><b style="overflow-wrap:anywhere">${esc(pay.etransfer||'')}</b>
@@ -12061,27 +12102,106 @@ function jfBuiltHtml_(r, admin){
       ${pay.card?`<div class="jfpay"><div class="grow" style="min-width:0"><div class="small muted">Card</div><b>Pay on this phone</b><div class="small muted">The card page opens here. They enter invoice ${esc(r.inv)} and ${fd$(owe)}.</div></div>
         <button class="secondary" style="flex:none;padding:8px 14px" onclick="jfCard_()">Open</button></div>`:''}
     </div>`}
+    ${jfSendHtml_(r)}
     ${admin?(r.sub!=null?jfAdminHtml_(r):(r.qbId?`<button class="secondary" style="width:100%;margin-top:8px" onclick="window.open('https://qbo.intuit.com/app/invoice?txnId=${encodeURIComponent(r.qbId)}','_blank')">Open it in QuickBooks</button>`:'')):''}
     <button class="ghost" style="width:100%;margin-top:6px" onclick="closeSheet()">Done</button>`;
+}
+/* v192 - WHAT IT IS FOR: the invoice's lines as the customer's invoice has them. A line's words show once - not again on the
+   next line when it has the same words (both labour lines carry the one description of the work). */
+function jfBillHtml_(r){
+  const b=r.bill; if(!b || !Array.isArray(b.lines) || !b.lines.length) return '';
+  const m=n=>(Number(n)<0?'−':'')+fd$(Math.abs(Number(n)||0));
+  const head=l=> l.labour ? `${esc(l.name)} · ${esc(jfNum_(l.qty))} h × ${m(l.rate)}`
+    : (Math.abs((Number(l.qty)||1)-1)>1e-6 ? `${esc(l.name)} · ${esc(jfNum_(l.qty))} × ${m(l.rate)}` : esc(l.name));
+  const rows=b.lines.map((l,i)=>{ const pv=i>0?b.lines[i-1]:null, words=l.desc && !(pv && pv.desc===l.desc) ? l.desc : '';
+    return `<div class="mmrow"><span>${head(l)}</span><b>${m(l.amount)}</b></div>${words?`<div class="small muted" style="margin:0 0 6px">${esc(words)}</div>`:''}`; }).join('');
+  return `<div class="card" style="margin:10px 0;padding:12px 14px" id="jfBill">
+      <div class="small muted" style="font-weight:800;letter-spacing:.04em">WHAT IT'S FOR</div>
+      ${rows}
+      <div class="mmrow"><span>Subtotal</span><b>${m(b.sub)}</b></div>
+      <div class="mmrow"><span>GST</span><b>${m(b.gst)}</b></div>
+      <div class="mmrow"><span><b>Total</b></span><b>${m(b.total)}</b></div>
+    </div>`;
+}
+/* v192 - SEND THEM THE BREAKDOWN, from this phone's own texts or email app (nothing is sent by the office) */
+function jfSendHtml_(r){
+  if(!r.msg) return '';                                   // an office from before v159 sends no breakdown to send
+  const j=jf, how=j&&j.sendHow, sent=Array.isArray(r.sent)?r.sent:[];
+  const done=sent.length?`<div class="small" style="margin:8px 0 0;color:var(--ok);font-weight:600">${sent.map(x=>`✓ ${x.how==='email'?'Emailed':'Texted'} to ${esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${x.by?' by '+esc(tdFirst(x.by)):''}`).join('<br>')}</div>`:'';
+  if(how){ const isE=how==='email', v=isE?(r.email||''):(r.phone||'');
+    return `<div class="card" style="margin:10px 0;padding:12px 14px;border-color:var(--accent)" id="jfSend">
+      <div class="small muted" style="font-weight:800;letter-spacing:.04em">${isE?'EMAIL IT TO THEM':'TEXT IT TO THEM'}</div>
+      <label>${isE?'Their email':'Their cell number'}</label>
+      <input id="jfSendTo" ${isE?'type="email" inputmode="email" autocomplete="off"':'type="tel" inputmode="tel" autocomplete="off"'} value="${esc(v)}" placeholder="${isE?'name@example.com':'780 555 1234'}">
+      <p class="small muted" style="margin:4px 0 8px">Your ${isE?'email':'texts'} app opens with the breakdown and how to pay written in. Check it, then tap send. ${isE?'The office is copied on it.':'The office gets a copy.'}</p>
+      <div class="row"><button class="secondary grow" onclick="jfSendOpen_('')">Cancel</button><button class="grow" onclick="jfSendGo_()">${isE?'✉️ Open my email':'💬 Open my texts'}</button></div>
+    </div>`; }
+  return `<div class="card" style="margin:10px 0;padding:12px 14px" id="jfSend">
+      <div class="small muted" style="font-weight:800;letter-spacing:.04em">SEND THEM THE BREAKDOWN</div>
+      <div class="row" style="margin-top:8px"><button class="secondary grow" onclick="jfSendOpen_('text')">💬 Text it</button><button class="secondary grow" onclick="jfSendOpen_('email')">✉️ Email it</button></div>
+      <p class="small muted" style="margin:6px 0 0">From your phone, with how to pay. The office gets a copy.</p>
+      ${done}
+    </div>`;
+}
+function jfSendOpen_(how){
+  const j=jf; if(!j||!j.res) return;
+  j.sendHow=how||''; jfPaint_();
+  setTimeout(()=>{ const el=document.getElementById(how?'jfSendTo':'jfSend'); if(el){ el.scrollIntoView({block:'center'}); if(how) try{ el.focus(); }catch(e){} } }, 60);
+}
+function jfSendGo_(){
+  const j=jf, r=j&&j.res; if(!r||!r.msg) return;
+  const how=j.sendHow==='email'?'email':'text', to=val('jfSendTo').trim();
+  if(how==='email' && !/^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$/.test(to)) return toast('Type their email address.');
+  if(how==='text' && String(to).replace(/\D/g,'').length<7) return toast('Type their cell number.');
+  const at=new Date().toISOString();
+  // the office's copy first: kept on this phone until the office has it (no signal now: it goes when there is)
+  jfSentQ_({ po:r.po||j.po, jobSite:r.jobSite||j.jobSite, how, to, at }); jfSentFlush_();
+  r.sent=(Array.isArray(r.sent)?r.sent:[]).concat([{ how, to, at, by:(S.me&&S.me.name)||'' }]);
+  j.sendHow=''; jfPaint_();
+  const url = how==='email'
+    ? 'mailto:'+to+'?cc='+encodeURIComponent(r.officeCopy||'admin@proes.ca')+'&subject='+encodeURIComponent(r.msg.subject||'')+'&body='+encodeURIComponent(r.msg.email||'')
+    : 'sms:'+String(to).replace(/[^\d+]/g,'')+'?&body='+encodeURIComponent(r.msg.sms||'');
+  setTimeout(()=>{ try{ jfOpenUrl_(url); }catch(e){ toast('Your '+(how==='email'?'email':'texts')+' app could not be opened.'); } }, 150);
+}
+function jfOpenUrl_(url){ window.location.href=url; }   // the phone's texts or email app takes the sms: or mailto: link
+/* the office's copies waiting on this phone: sent when there is signal (start-up, every minute, back on screen) */
+function jfSentQGet_(){ try{ const q=JSON.parse(localStorage.getItem('jfSentQ')||'[]'); return Array.isArray(q)?q:[]; }catch(e){ return []; } }
+function jfSentQSet_(q){ try{ localStorage.setItem('jfSentQ', JSON.stringify(q.slice(-30))); }catch(e){} }
+function jfSentQ_(it){ const q=jfSentQGet_(); q.push(it); jfSentQSet_(q); }
+let _jfSentBusy=false;
+async function jfSentFlush_(){
+  if(_jfSentBusy || !S.online || !S.session) return;
+  if(!jfSentQGet_().length) return;
+  _jfSentBusy=true;
+  const same=(a,b)=>a.at===b.at && a.how===b.how && a.to===b.to && a.po===b.po;
+  try{
+    for(const it of jfSentQGet_()){
+      try{ await api('jfSent', it, { bg:true, timeout:45000 }); jfSentQSet_(jfSentQGet_().filter(x=>!same(x,it))); }
+      catch(e){ if(e && e.kind==='server'){ jfSentQSet_(jfSentQGet_().filter(x=>!same(x,it))); console.warn('[jfSent] refused:', e.message); } else break; }
+    }
+  } finally { _jfSentBusy=false; }
 }
 function jfAdminHtml_(r){
   const lab=(r.labour||[]).map(l=>`<div class="mmrow"><span>${l.role==='journeyman'?'Journeyman':'Apprentice'} · ${jfNum_(l.qty)} h × ${fd$(l.rate)}</span><b>${fd$(l.qty*l.rate)}</b></div>`).join('');
   const words=(r.labour||[]).map(l=>l.desc).filter(Boolean)[0]||'';
   const mat=r.materials?`<div class="mmrow"><span>Materials${r.partsCost?` · parts ${fd$(r.partsCost)} + ${r.pct}%`:''}${r.permit?` · permit ${fd$(r.permit)} at cost`:''}</span><b>${fd$(r.materials)}</b></div>
       ${r.materialsDesc?`<div class="small muted" style="margin:0 0 6px">${esc(r.materialsDesc)}</div>`:''}`:'';
-  return `<div class="card" style="margin:10px 0;padding:12px 14px">
-      <div class="small muted" style="font-weight:800;letter-spacing:.04em">FOR YOU ONLY</div>
-      ${lab}${words?`<div class="small muted" style="margin:0 0 6px">“${esc(words)}”</div>`:''}${mat}
+  const n=(r.flags||[]).length+(r.checks||[]).length;
+  // v192 - folded away, closed every time (audit 3: the cost and the markup showed right under "Show the customer this total")
+  return `<details class="card" style="margin:10px 0;padding:12px 14px" id="jfMine">
+      <summary class="small" style="font-weight:800;letter-spacing:.04em;color:var(--muted);cursor:pointer">🔒 FOR YOU ONLY${n?` · ${n} thing${n===1?'':'s'} to check`:''} — tap to open</summary>
+      <div style="margin-top:6px">${lab}${words?`<div class="small muted" style="margin:0 0 6px">“${esc(words)}”</div>`:''}${mat}
       <div class="mmrow"><span>Subtotal</span><b>${fd$(r.sub)}</b></div><div class="mmrow"><span>GST</span><b>${fd$(r.gst)}</b></div>
       ${(r.flags||[]).length?`<div class="banner offline" style="margin:8px 0 0">${r.flags.map(f=>'⚠ '+esc(f)).join('<br>')}</div>`:''}
       ${(r.checks||[]).length?`<div class="banner ot" style="margin:8px 0 0">Check: ${r.checks.map(esc).join('; ')}</div>`:''}
-      ${r.qbId?`<button class="secondary" style="width:100%;margin-top:10px" onclick="window.open('https://qbo.intuit.com/app/invoice?txnId=${encodeURIComponent(r.qbId)}','_blank')">Open it in QuickBooks</button>`:''}
-    </div>`;
+      ${r.qbId?`<button class="secondary" style="width:100%;margin-top:10px" onclick="window.open('https://qbo.intuit.com/app/invoice?txnId=${encodeURIComponent(r.qbId)}','_blank')">Open it in QuickBooks</button>`:''}</div>
+    </details>`;
 }
 /* Paul's side: a stopped one, on Today or right after his own tap */
 function jfWaitHtml_(j){
   const w=j.list&&j.list.waiting; if(!w) return '';
-  if(!(S.me && S.me.role==='admin') || !w.question) return `<div class="banner sync" style="margin:6px 0">🕓 Sent to Paul ${esc(fmtDay(w.at))} at ${esc(fmtTime(w.at))}: ${esc(w.reason||'he will finish this invoice.')}</div>`;
+  if(!(S.me && S.me.role==='admin')) return `<div class="banner sync" style="margin:6px 0">🕓 Sent to Paul ${esc(fmtDay(w.at))} at ${esc(fmtTime(w.at))}: ${esc(w.reason||'he will finish this invoice.')}</div>`;
+  if(!w.question) return `<div class="banner sync" style="margin:6px 0">🕓 Waiting for you since ${esc(fmtDay(w.at))} at ${esc(fmtTime(w.at))}${w.by?' ('+esc(w.by)+' tapped Job finished)':''}: ${esc(w.reason||'')}</div>`;   // v192 - not "Sent to Paul", to Paul
   const ck=reg({ po:j.po, jobSite:j.jobSite, question:w.question, choices:w.choices||[], reason:w.reason });
   return `<div class="card" style="margin:6px 0;border-color:var(--warn)"><p class="small" style="margin-top:0">🕓 ${esc(w.by||'The crew')} tapped Job finished ${esc(fmtDay(w.at))} at ${esc(fmtTime(w.at))}. ${esc(w.reason||'')}</p>${jfAskHtml_(ck, dereg(ck))}</div>`;
 }
@@ -12123,6 +12243,8 @@ function openTodaySpot(k){
   sheet(`<h2>🏁 ${esc(w.jobSite||w.po)}</h2>
     <p class="small muted" style="margin-top:-4px">${esc(w.po||'')}${w.by?' · '+esc(w.by)+' tapped Job finished':''} ${esc(fmtDay(w.at))} at ${esc(fmtTime(w.at))}</p>
     <p>${esc(w.reason||'')}</p>
+    ${w.paul?`<p class="small" style="margin:0 0 6px">✏️ Your corrected parts screen goes with it, not the crew's numbers.</p>`:''}
+    ${w.paulCut?`<p class="small" style="margin:0 0 6px;color:var(--warn)">Your corrections were too many to keep here: tap Check the hours and parts and build it from there.</p>`:''}
     ${jfAskHtml_(k, w)}
     <button class="secondary" style="width:100%;margin-top:8px" onclick="jfOpenK_('${reg({ po:w.po||'', jobSite:w.jobSite||'' })}')">🕒 Check the hours and parts</button>
     <button class="secondary" style="width:100%;margin-top:8px" onclick="jfDrop_('${k}',this)">I'll invoice it myself</button>
@@ -12134,7 +12256,7 @@ function jdSpotHtml_(po, pk){
   return `${spotOn_() && !skip?`<button class="jfbtn" style="width:100%;margin:2px 0 6px" onclick="jfOpenK_('${pk}')">🏁 Invoice on the spot</button>`:''}
     ${admin?`<p class="small muted" style="margin:0 0 6px">${skip
       ?`🔒 On the spot: off for this job — you invoice it yourself. <a href="#" onclick="jfSkipSet_('${k}',false);return false" style="color:var(--accent2)">Let the crew</a>`
-      :`🏁 On the spot: the crew may invoice this job. <a href="#" onclick="jfSkipSet_('${k}',true);return false" style="color:var(--accent2)">I'll invoice it myself</a>`}</p>`:''}`;
+      :`🏁 On the spot: ${spotOn_()?'the crew may invoice this job.':'the crew may invoice this job once Invoices on the spot is switched on.'} <a href="#" onclick="jfSkipSet_('${k}',true);return false" style="color:var(--accent2)">I'll invoice it myself</a>`}</p>`:''}`;   // v192 - not "may" while it is off
 }
 async function jfSkipSet_(k, on){
   const ref=dereg(k); if(!ref) return;
@@ -12149,7 +12271,7 @@ async function jfSkipSet_(k, on){
 function jfSettingsHtml_(sp){
   return `<div class="card" style="margin:8px 0">
       <h3 style="margin-top:0">🏁 Invoices on the spot</h3>
-      <p class="small muted">When it's on, the crew get <b>🏁 Job finished</b> on the Clock screen. They check the parts (never a price) and the final invoice is built in QuickBooks in about half a minute, for them to show the customer with these pay details. Nothing is sent from their phone: you send the invoice from QuickBooks after you check it. Hours not approved yet go on it and are flagged to you on Today; no truck charge is added. A job you invoice yourself (milestones) is marked in its Job details.</p>
+      <p class="small muted">When it's on, the crew get <b>🏁 Job finished</b> on the Clock screen. They check the parts (never a price) and the final invoice is built in QuickBooks in about half a minute. They show the customer what it's for - the labour, one materials line and the total, never a cost or the markup - with these pay details, or text or email it to them from their own phone. The office gets a copy of everything sent (on Today, and an email copy). You send the invoice from QuickBooks after you check it. Hours not approved yet go on it and are flagged to you on Today; no truck charge is added. A job you invoice yourself (milestones) is marked in its Job details.</p>
       <label class="row" style="gap:10px;align-items:center;margin-top:8px"><input id="jfOn" type="checkbox" style="width:auto" ${sp.on?'checked':''}> <span><b>Switched ${sp.on?'on':'off'}</b> — tick to let the crew build it when they finish a job</span></label>
       <label>E-transfer to</label><input id="jfEt" type="email" value="${esc(sp.etransfer||'')}" autocomplete="off">
       <label>Card payment page (Helcim)</label><input id="jfCard" value="${esc(sp.card||'')}" spellcheck="false" autocomplete="off">
@@ -12159,7 +12281,7 @@ function jfSettingsHtml_(sp){
 async function jfSettingsSave_(btn){
   const on=!!(document.getElementById('jfOn')||{}).checked, etransfer=val('jfEt').trim(), card=val('jfCard').trim();
   const was=!!(S._qbo && S._qbo.spot && S._qbo.spot.on);
-  if(on && !was && !confirm('Switch on invoices on the spot?\n\nThe crew will see 🏁 Job finished on the Clock screen, and the final invoice is built in QuickBooks when they tap it. Nothing is sent to the customer.')) return;
+  if(on && !was && !confirm('Switch on invoices on the spot?\n\nThe crew will see 🏁 Job finished on the Clock screen, and the final invoice is built in QuickBooks when they tap it. They can show the customer what it is for, or text or email it from their own phone - the office gets a copy. You send the invoice from QuickBooks.')) return;
   const label=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>';
   try{ const r=await api('jfSettings',{ on, etransfer, card },{timeout:60000});
     S.config=S.config||{}; S.config.spot=!!r.on; saveBootCache();
@@ -14686,7 +14808,33 @@ function wakeOffice_(){
   try{ fetch(CONFIG.APPS_SCRIPT_URL+'?wake=1', {mode:'no-cors', cache:'no-store'}).catch(()=>{}); }catch(e){}
 }
 wakeOffice_();
-document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') wakeOffice_(); });
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible'){ wakeOffice_(); swUpdCheck_(); if(S._updReady) updReloadSoon_(); jfSentFlush_(); } });
+/* v192 - A NEW VERSION LOADS ITSELF (audit 3: the app only updated on the second open after a change and never while it was
+   left open, so a crew phone could run the morning's app all day). The service worker fetches a new version as soon as it is
+   looked for, and takes over this page; the page then reloads - at a quiet moment: no pop-up open, nothing being typed,
+   nothing on its way to the office. It is looked for whenever the app comes back to the screen (at most every 10 minutes),
+   and at start-up when the office says this copy is older than it takes (minApp). */
+let _swHadCtl=false;
+function updReloadSoon_(){
+  S._updReady=true;
+  const tryIt=()=>{
+    clearTimeout(S._updT); if(!S._updReady) return;
+    const ae=document.activeElement, typing=!!ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
+    if(S._sheet || typing || mutsInFlight>0 || btnBusyN>0){ S._updT=setTimeout(tryIt, 5000); return; }
+    let last=0; try{ last=Number(sessionStorage.getItem('updReloadAt'))||0; }catch(e){}
+    if(Date.now()-last < 60000){ S._updT=setTimeout(tryIt, 60500-(Date.now()-last)); return; }   // never twice in a minute: once the minute is up
+    try{ sessionStorage.setItem('updReloadAt', String(Date.now())); }catch(e){}
+    S._updReady=false; try{ toast('Updating the app…', 2000); }catch(e){}
+    setTimeout(()=>location.reload(), 700);
+  };
+  tryIt();
+}
+function swUpdCheck_(force){
+  if(!('serviceWorker' in navigator) || !navigator.onLine) return;
+  if(!force && Date.now()-(S._swChk||0) < 10*60000) return;
+  S._swChk=Date.now();
+  try{ navigator.serviceWorker.getRegistration().then(reg=>{ if(reg) reg.update().catch(()=>{}); }).catch(()=>{}); }catch(e){}
+}
 document.addEventListener('visibilitychange', ()=>{
   if (document.visibilityState!=='visible'){
     // v43 — going to the background with punches waiting: the browser takes over the sending.
@@ -14725,6 +14873,10 @@ async function start(){
      either: awaiting it would put the sw.js fetch in front of the first paint, and offline that
      fetch fails, which is precisely the moment the screen has to come up regardless. */
   if ('serviceWorker' in navigator){
+    // v192 - a worker taking over a page it already controlled = a new version is in: reload at a quiet moment (not on the
+    // very first install, when it takes over a page that had none)
+    try{ _swHadCtl=!!navigator.serviceWorker.controller;
+      navigator.serviceWorker.addEventListener('controllerchange', ()=>{ if(_swHadCtl) updReloadSoon_(); _swHadCtl=true; }); }catch(e){}
     try { navigator.serviceWorker.register('./sw.js').catch(()=>{}); } catch(e){}
   }
   // v43 — what the service worker needs to send punches on its own (it cannot see this script):
@@ -14739,7 +14891,7 @@ async function start(){
   if (S.queued) registerSync_();
   // periodic background sync while app is open (flushQueue is a no-op when the queue is
   // empty); a full data refresh only every 5 min — it costs a 4-6s server call.
-  setInterval(()=>{ if(S.online && S.booted){ flushQueue(); } }, 60000);
+  setInterval(()=>{ if(S.online && S.booted){ flushQueue(); jfSentFlush_(); } }, 60000);
   setInterval(()=>{ if(S.online && S.booted && !S._sheet){ refresh(true); } }, 300000);
 }
 window.onCredential=onCredential; // GIS callback
