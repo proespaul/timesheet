@@ -780,7 +780,14 @@ function jfMsg_(r, signer) {
       paid ? 'It is paid. Thank you!' : 'To pay now:\n- e-transfer ' + $(owe) + ' to ' + pay.etransfer + ', with "invoice ' + inv + '" as the message'
         + (pay.card ? '\n- or by card: ' + pay.card + ' (enter invoice ' + inv + ' and ' + $(owe) + ')' : ''),
       '', after, '', 'Thank you,', (signer ? signer + '\n' : '') + co]).join('\n');
-  return { sms: sms, subject: 'Invoice #' + inv + ' from ' + co + ' - ' + $(total), email: email };
+  // v160 - the words that go WITH the picture of the breakdown (Paul, 30 Nov: "instead of the text, can we use like a picture
+  // style ... and maybe a link for helcim if they're paying through it"): the card link first, since a picture cannot be tapped
+  var share = paid ? co + ' - invoice #' + inv + ': ' + $(total) + ', GST included. It is paid. Thank you!'
+    : [co + ' - invoice #' + inv + ': ' + $(owe) + (owe < total - 0.005 ? ' still owing' : ', GST included') + '.',
+       pay.card ? 'Pay by card here: ' + pay.card + ' (enter invoice ' + inv + ' and ' + $(owe) + ')' : '',
+       (pay.card ? 'Or e-transfer to ' : 'E-transfer to ') + pay.etransfer + ' with "invoice ' + inv + '" as the message.',
+       after].filter(Boolean).join('\n');
+  return { sms: sms, subject: 'Invoice #' + inv + ' from ' + co + ' - ' + $(total), email: email, share: share, shareTitle: 'Invoice #' + inv + ' from ' + co };
 }
 function jfMayFinish_(user, po, job) {
   if (user.role === 'admin') return true;
@@ -1274,16 +1281,21 @@ function jfSent_(user, p) {
   if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can do this.');
   var done = jfDoneGet_(po, job);
   if (!done || !done.built) throw new Error('No invoice was built on the spot for this job.');
-  var how = p.how === 'email' ? 'email' : 'text', to = String(p.to || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  // v160 - 'picture': the breakdown drawn as a picture and sent from the phone's share menu (the person picks who in their app)
+  var how = p.how === 'email' ? 'email' : p.how === 'picture' ? 'picture' : 'text', to = String(p.to || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   var at = (p.at && !isNaN(new Date(p.at))) ? new Date(p.at).toISOString() : new Date().toISOString(), who = user.name || user.email;
   var list = Array.isArray(done.sent) ? done.sent : [];
   if (list.some(function (x) { return x.at === at && x.how === how && x.to === to && x.by === who; })) return { sent: list, repeat: true };
   done.sent = list.concat([{ how: how, to: to, at: at, by: who, inv: String(done.inv || ''), total: done.total }]).slice(-10);
   try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(done)); } catch (e) {}
   var m = null; try { m = done.bill ? jfMsg_(done, who) : null; } catch (e) {}
-  var words = m ? (how === 'email' ? 'Subject: ' + m.subject + '\n' + m.email : m.sms) : '';
-  try { log_(user, 'jfSent', job || done.jobSite || '', po, (how === 'email' ? 'emailed' : 'texted') + ' the breakdown of invoice #' + done.inv + ' (' + jfMoney_(done.total) + ') to '
-      + (to || (how === 'email' ? 'an address typed on the phone' : 'a number typed on the phone')) + (how === 'email' ? ', with a copy to ' + JF_.OFFICE_COPY : '') + '. The words:\n' + words); } catch (e) {}
+  // v160 - for a picture, what it shows line by line (the phone draws it from these same lines) and the words sent with it
+  var pic = how === 'picture' && done.bill ? (done.bill.lines || []).map(function (l) { return l.name + (l.labour ? ' ' + jfQ_(l.qty) + ' h x ' + jfMoney_(l.rate) : '') + ': ' + jfMoney_(l.amount); })
+      .concat(['Subtotal ' + jfMoney_(done.bill.sub) + ', GST ' + jfMoney_(done.bill.gst) + ', total ' + jfMoney_(done.bill.total)]).join('\n') : '';
+  var words = m ? (how === 'email' ? 'Subject: ' + m.subject + '\n' + m.email : how === 'picture' ? 'The picture shows:\n' + pic + '\nThe words sent with it:\n' + m.share : m.sms) : '';
+  try { log_(user, 'jfSent', job || done.jobSite || '', po, (how === 'picture' ? 'sent a picture of the breakdown of invoice #' + done.inv + ' (' + jfMoney_(done.total) + ') from their phone' + (to ? ' to ' + to : '') + '. '
+      : (how === 'email' ? 'emailed' : 'texted') + ' the breakdown of invoice #' + done.inv + ' (' + jfMoney_(done.total) + ') to '
+      + (to || (how === 'email' ? 'an address typed on the phone' : 'a number typed on the phone')) + (how === 'email' ? ', with a copy to ' + JF_.OFFICE_COPY : '') + '. The words:\n') + words); } catch (e) {}
   try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {}
   return { sent: done.sent };
 }

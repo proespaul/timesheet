@@ -552,7 +552,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 192;
+const APP_V = 193;
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -3898,8 +3898,9 @@ function openTodayDraft(k){
       : `<p>If it is still the initial draft at cost, correct it in QuickBooks, then build the final draft. Nothing is sent to the customer by either. The job turns <b>Invoiced</b> once the invoice has gone out, and <b>Closed</b> once it is paid.</p>`}
     ${sp?`<p class="small" style="margin:4px 0">🏁 ${esc(sp[0])}.</p>${sp.length>1?`<div class="banner offline" style="margin:6px 0">Check before you send it:<br>${sp.slice(1).map(x=>'⚠ '+esc(x)).join('<br>')}</div>`:''}`:''}
     ${sent.length?`<div class="card" style="margin:8px 0;padding:10px 12px"><div class="small muted" style="font-weight:800;letter-spacing:.04em">SENT TO THE CUSTOMER FROM THE CREW'S PHONE</div>
-      ${sent.map(x=>`<div class="small" style="margin-top:4px">📤 ${esc(x.by||'The crew')} ${x.how==='email'?'emailed':'texted'} the breakdown to ${esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}</div>`).join('')}
-      <div class="small muted" style="margin-top:4px">Every word sent is in the Activity Log${sent.some(x=>x.how==='email')?'; the emails also copied admin@proes.ca':''}.</div></div>`:''}
+      ${sent.map(x=>`<div class="small" style="margin-top:4px">📤 ${esc(x.by||'The crew')} ${x.how==='picture'?'sent the picture of the breakdown'+(x.to?' to '+esc(x.to):''):(x.how==='email'?'emailed':'texted')+' the breakdown to '+esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}</div>`).join('')}
+      <div class="small muted" style="margin-top:4px">${sent.some(x=>x.how==='picture')?'What the picture shows and the words sent with it are':'Every word sent is'} in the Activity Log${sent.some(x=>x.how==='email')?'; the emails also copied admin@proes.ca':''}.</div>
+      <button class="secondary" style="width:100%;margin-top:8px" onclick="closeSheetDom();jfOpenK_('${reg({ po:it.po||'', jobSite:it.name||'' })}')">🧾 See what the crew showed them</button></div>`:''}
     ${sp && dated && dated<today?`<div class="card" style="margin:8px 0;padding:10px 12px" data-jfdate="${esc(dk)}"><div class="small">📅 It is dated <b>${esc(tdShort(dated))}</b>, the day it was built. Your rule dates an invoice the day it is sent.</div>
       <button class="secondary" style="width:100%;margin-top:6px" onclick="jfDateToday_('${dk}',this)">📅 Date it today, ${esc(tdShort(today))} — right before you send it</button></div>`:''}
     ${it.final&&it.final.qbAt&&it.final.total!=null?`<p class="small">Total in QuickBooks <b>$${Number(it.final.total).toLocaleString('en-CA',{minimumFractionDigits:2,maximumFractionDigits:2})}</b> with GST, as QuickBooks had it at ${esc(fdWhen(it.final.qbAt)||it.final.qbAt)}.</p>`:''}
@@ -11659,7 +11660,7 @@ function openJobFinished(){
     <div style="text-align:left;margin:12px 0">
       <div class="jfstep"><b>1</b><span>Review your day and clock out, like always.</span></div>
       <div class="jfstep"><b>2</b><span>Check the parts you used.</span></div>
-      <div class="jfstep"><b>3</b><span>The invoice is built in QuickBooks (about half a minute). Show the customer what it's for and how they can pay, or text or email it to them.</span></div>
+      <div class="jfstep"><b>3</b><span>The invoice is built in QuickBooks (about half a minute). Show the customer what it's for and how they can pay, or ${jfCanPic_()?'send them a picture of it':'text or email it to them'}.</span></div>
     </div>
     <p class="small muted">The office gets a copy of anything you send, checks the invoice and sends it to the customer.</p>
     <div class="row" style="margin-top:14px">
@@ -11919,6 +11920,7 @@ function jfPaint_(){
   sheet(head+body);
   keepSheet_();
   if(j.stage==='parts') jfSum_();
+  if(j.stage==='result') jfPicPrep_();   // v193 - the picture is made before the tap, so sharing opens at once
 }
 /* v190/v191 - the crew's tap goes to Paul, not to QuickBooks: the button says so, and there is no total to show yet */
 function jfToPaul_(L){ return !(S.me && S.me.role==='admin') && !!(L && (L.noLog || L.dupWarn || L.paulPicks || L.closedLog)); }
@@ -11948,7 +11950,7 @@ function jfPartsHtml_(j){
     <button class="secondary ${j.adding?'hidden':''}" id="jfAddBtn" style="width:100%;margin-top:6px" onclick="jfAddOpen_()">➕ Add a part</button>
     <div id="jfSum" class="small muted" style="margin-top:8px"></div>
     ${L.noPo?`<p class="small muted" style="margin:10px 0 6px">Paul invoices this one from the office.</p>
-    <button class="secondary" style="width:100%;margin-top:4px" onclick="closeSheet()">Close</button>`:`<p class="small muted" style="margin:10px 0 6px">${toPaul?'Hours and parts right? Send them to Paul. He builds this invoice, so there is no total to show the customer yet.':(admin?'Hours and parts right? Build it. You can show it to them, or text or email them what it\'s for — you send the invoice from QuickBooks once you have checked it.':'Hours and parts right? Build it. Then show the customer what it\'s for, or text or email it to them — the office gets a copy, checks it and sends the invoice.')}</p>
+    <button class="secondary" style="width:100%;margin-top:4px" onclick="closeSheet()">Close</button>`:`<p class="small muted" style="margin:10px 0 6px">${toPaul?'Hours and parts right? Send them to Paul. He builds this invoice, so there is no total to show the customer yet.':(admin?'Hours and parts right? Build it. You can show it to them, or '+(jfCanPic_()?'send them a picture of it':'text or email them what it\'s for')+' — you send the invoice from QuickBooks once you have checked it.':'Hours and parts right? Build it. Then show the customer what it\'s for, or '+(jfCanPic_()?'send them a picture of it':'text or email it to them')+' — the office gets a copy, checks it and sends the invoice.')}</p>
     <button id="jfGo" class="jfgo" style="width:100%" onclick="jfBuildGo_()">${toPaul?'📨 Send it to Paul':'🧾 Build the invoice'}</button>
     <button class="ghost" style="width:100%;margin-top:4px" onclick="closeSheet()">Not now</button>`}`;
 }
@@ -12092,8 +12094,8 @@ function jfBuiltHtml_(r, admin){
       ${r.paid?`<div class="jfpaid">✅ Paid</div>`:part?`<div class="small" style="margin-top:6px;font-weight:800">Still owing ${fd$(owe)}</div>`:''}
     </div>
     ${r.changed?`<p class="small muted" style="margin:6px 0 0">The office changed this invoice after it was built. This is the invoice now.</p>`:''}
-    <p class="small muted" style="margin:8px 0 0">${admin?'Show them this, or text or email it to them. You send the invoice from QuickBooks once you have checked it.'
-      :'Show the customer this, or text or email it to them. The office checks it and sends them the invoice.'}</p>
+    <p class="small muted" style="margin:8px 0 0">${admin?'Show them this, or '+(r.bill&&jfCanPic_()?'send them the picture of it':'text or email it to them')+'. You send the invoice from QuickBooks once you have checked it.'
+      :'Show the customer this, or '+(r.bill&&jfCanPic_()?'send them the picture of it':'text or email it to them')+'. The office checks it and sends them the invoice.'}</p>
     ${jfBillHtml_(r)}
     ${r.paid?'':`<div class="card" style="margin:10px 0;padding:12px 14px">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">IF THEY WANT TO PAY NOW</div>
@@ -12123,11 +12125,117 @@ function jfBillHtml_(r){
       <div class="mmrow"><span><b>Total</b></span><b>${m(b.total)}</b></div>
     </div>`;
 }
-/* v192 - SEND THEM THE BREAKDOWN, from this phone's own texts or email app (nothing is sent by the office) */
+/* v193 - THE BREAKDOWN AS A PICTURE (Paul, 30 Nov: "instead of the text, can we use like a picture style like on the third
+   photo that shows them all that in a nice format like the photo and maybe a link for helcim if they're paying through it").
+   Drawn on this phone from the invoice's own lines (r.bill), the way this screen shows them: the PRO logo, the blue total,
+   what it's for, how to pay, and that the office sends the invoice. 1080 px wide. Nothing but r.bill, the total, the pay
+   details and the job number is drawn - never a cost or the markup. The card link goes in the words sent with it (a
+   picture cannot be tapped). Sent from the phone's own share menu: the person picks Messages, email, and who. */
+const JF_PIC_={ W:1080, P:56, IN:44, font:'-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+  navy:'#1F3864', accent:'#2E75B6', text:'#1a2947', muted:'#5b6b85', line:'#d9e1ed' };
+function jfPicDraw_(r, logo){
+  const Z=JF_PIC_, W=Z.W, P=Z.P, IN=Z.IN, b=r.bill||{lines:[]}, pay=r.pay||{};
+  const total=Number(b.total!=null?b.total:r.total)||0, owe=jfOwing_(r), part=!r.paid && owe<total-0.005;
+  const m=n=>(Number(n)<0?'−':'')+fd$(Math.abs(Number(n)||0)), inner=W-2*P-2*IN;
+  const c=document.createElement('canvas'); c.width=W; c.height=200;
+  let g=c.getContext('2d'), draw=false, y=0;
+  const font=(wt,px)=>{ g.font=wt+' '+px+'px '+Z.font; };
+  const spaced=on=>{ try{ g.letterSpacing=on?'3px':'0px'; }catch(e){} };
+  const wrap=(t,maxW)=>{ const out=[]; let line='';
+    String(t||'').split(/\s+/).filter(Boolean).forEach(w=>{ const tl=line?line+' '+w:w; if(!line || g.measureText(tl).width<=maxW) line=tl; else { out.push(line); line=w; } });
+    if(line) out.push(line); return out; };
+  const text=(t,x0,yb,color,align)=>{ if(!draw) return; g.fillStyle=color; g.textAlign=align||'left'; g.fillText(t,x0,yb); };
+  const rr=(x0,y0,w,h,rad)=>{ g.beginPath(); g.moveTo(x0+rad,y0); g.arcTo(x0+w,y0,x0+w,y0+h,rad); g.arcTo(x0+w,y0+h,x0,y0+h,rad); g.arcTo(x0,y0+h,x0,y0,rad); g.arcTo(x0,y0,x0+w,y0,rad); g.closePath(); };
+  const sep=()=>{ y+=12; if(draw){ g.strokeStyle=Z.line; g.lineWidth=2; g.beginPath(); g.moveTo(P+IN,y); g.lineTo(W-P-IN,y); g.stroke(); } y+=22; };
+  const row=(left,right,bold)=>{ const px=bold?46:42; font(800,px); const aw=g.measureText(right).width; font(bold?800:500,px);
+    wrap(left, inner-aw-28).forEach((t,i)=>{ text(t,P+IN,y+px,Z.text); if(i===0){ font(800,px); text(right,W-P-IN,y+px,Z.text,'right'); font(bold?800:500,px); } y+=px+16; }); };
+  const card=(title, body)=>{ const t0=y; y+=IN; font(800,32); spaced(true); text(title,P+IN,y+32,Z.muted); spaced(false); y+=32+24; body(); y+=IN-12;
+    if(draw){ g.strokeStyle=Z.line; g.lineWidth=3; rr(P,t0,W-2*P,y-t0,40); g.stroke(); } y+=32; };
+  const pass=()=>{
+    y=P;
+    if(logo){ const sz=230; if(draw) g.drawImage(logo,(W-sz)/2,y,sz,sz); y+=sz+6; }
+    else { font(800,56); text('PRO Electrical Services',W/2,y+56,Z.navy,'center'); y+=80; }
+    font(500,32); text('proes.ca',W/2,y+32,Z.muted,'center'); y+=32+36;
+    // the total, as the blue card on the screen
+    const top=y, h0=(part||r.paid)?410:356;
+    if(draw){ const gr=g.createLinearGradient(P,top,W-P,top+h0); gr.addColorStop(0,Z.navy); gr.addColorStop(1,Z.accent); g.fillStyle=gr; rr(P,top,W-2*P,h0,44); g.fill(); }
+    y=top+50; font(800,34); spaced(true); text('INVOICE #'+String(r.inv||''),W/2,y+34,'rgba(255,255,255,.85)','center'); spaced(false);
+    y+=34+26; font(800,132); text(fd$(total),W/2,y+118,'#ffffff','center'); y+=118+34;
+    font(500,38); wrap('GST included'+(r.customer?' · '+r.customer:''),W-2*P-96).slice(0,2).forEach(t=>{ text(t,W/2,y+38,'rgba(255,255,255,.92)','center'); y+=50; });
+    if(r.paid){ font(800,40); text('Paid. Thank you!',W/2,y+46,'#ffffff','center'); }
+    else if(part){ font(800,40); text('Still owing '+fd$(owe),W/2,y+46,'#ffffff','center'); }
+    y=top+h0+32;
+    card("WHAT IT'S FOR", ()=>{
+      (b.lines||[]).forEach((l,i)=>{
+        const head=l.labour ? l.name+' · '+jfNum_(l.qty)+' h × '+m(l.rate) : (Math.abs((Number(l.qty)||1)-1)>1e-6 ? l.name+' · '+jfNum_(l.qty)+' × '+m(l.rate) : l.name);
+        row(head, m(l.amount));
+        const pv=i>0?b.lines[i-1]:null, words=l.desc && !(pv && pv.desc===l.desc) ? l.desc : '';
+        if(words){ font(400,34); wrap(words, inner).slice(0,6).forEach(t=>{ text(t,P+IN,y+34,Z.muted); y+=46; }); y+=4; }
+        sep();
+      });
+      row('Subtotal', m(b.sub)); sep(); row('GST', m(b.gst)); sep(); row('Total', m(b.total!=null?b.total:total), true);
+    });
+    if(!r.paid) card('HOW TO PAY', ()=>{
+      font(500,32); text('E-transfer to',P+IN,y+32,Z.muted); y+=46;
+      font(800,42); wrap(pay.etransfer||'',inner).forEach(t=>{ text(t,P+IN,y+42,Z.text); y+=56; });
+      font(400,34); text('Message: invoice '+String(r.inv||'')+(part?' · '+fd$(owe):''),P+IN,y+34,Z.muted); y+=48;
+      if(pay.card){ sep(); font(500,32); text('Card',P+IN,y+32,Z.muted); y+=46;
+        font(700,40); wrap('Tap the card payment link sent with this picture.',inner).forEach(t=>{ text(t,P+IN,y+40,Z.text); y+=54; });
+        font(400,34); text('Enter invoice '+String(r.inv||'')+' and '+fd$(owe)+'.',P+IN,y+34,Z.muted); y+=48; }
+    });
+    font(400,32);
+    [(r.po?'Job '+r.po+' · ':'')+new Date().toLocaleDateString('en-CA',{month:'short',day:'numeric',year:'numeric'}), 'The office checks it and sends you the invoice.']
+      .forEach(t=>{ text(t,W/2,y+32,Z.muted,'center'); y+=46; });
+  };
+  pass();
+  c.height=Math.ceil(y+P-20); g=c.getContext('2d'); draw=true;
+  g.fillStyle='#ffffff'; g.fillRect(0,0,W,c.height); g.textBaseline='alphabetic';
+  pass();
+  return c;
+}
+function jfPicLogo_(){
+  if(!jfPicLogo_.p) jfPicLogo_.p=new Promise(res=>{ const im=new Image(); let done=false; const fin=v=>{ if(done) return; done=true; if(!v) jfPicLogo_.p=null; res(v); };
+    im.onload=()=>fin(im); im.onerror=()=>fin(null); setTimeout(()=>fin(null),4000); im.src='logos/pro.png'; });
+  return jfPicLogo_.p;
+}
+async function jfPicMake_(r){
+  const logo=await jfPicLogo_(), c=jfPicDraw_(r, logo);
+  // a JPEG: about a third of the size of a PNG of it (≈250 KB), so it goes as a picture text (MMS) too
+  return await new Promise((res,rej)=>c.toBlob(bl=>bl?res(bl):rej(new Error('The picture could not be made.')),'image/jpeg',0.92));
+}
+/* made as soon as the screen shows (sharing must open on the tap itself), again when the invoice changes */
+function jfPicPrep_(){
+  const j=jf, r=j&&j.res; if(!r||!r.built||r.voided||!r.bill) return;
+  const key=[r.inv,r.total,r.balance,r.paid].join('|'); if(j.picKey===key) return;
+  j.picKey=key; j.picBlob=null;
+  jfPicMake_(r).then(bl=>{ if(jf!==j || j.picKey!==key) return; j.picBlob=bl; try{ if(j.picUrl) URL.revokeObjectURL(j.picUrl); j.picUrl=URL.createObjectURL(bl); }catch(e){} if(j.showPic) jfPaint_(); })
+    .catch(e=>console.warn('[jfPic]', e));
+}
+/* can this phone send a picture from the app? (Android and iPhone can; most computers cannot) */
+function jfCanPic_(){ try{ return !!(navigator.share && navigator.canShare && navigator.canShare({ files:[new File([new Blob(['x'])],'x.jpg',{type:'image/jpeg'})] })); }catch(e){ return false; } }
+async function jfPicShare_(){
+  const j=jf, r=j&&j.res; if(!r||!r.msg) return;
+  let blob=j.picBlob; if(!blob){ try{ blob=await jfPicMake_(r); j.picBlob=blob; }catch(e){} }
+  if(!blob){ j.words=true; jfPaint_(); return toast('The picture could not be made. Text or email it as words below.', 6000); }
+  const file=new File([blob], 'PRO-invoice-'+String(r.inv||'')+'.jpg', { type:'image/jpeg' });
+  const data={ files:[file], title:r.msg.shareTitle||'', text:r.msg.share||'' };
+  if(!(navigator.share && navigator.canShare && navigator.canShare(data))){ j.words=true; jfPaint_(); return toast('This phone cannot send a picture from the app. Text or email it as words instead.', 6000); }
+  try{ await navigator.share(data); }
+  catch(e){ if(e && e.name==='AbortError') return; toast('Sharing did not open: '+((e&&e.message)||e), 6000); return; }
+  // the office's copy (kept on this phone until the office has it)
+  const at=new Date().toISOString();
+  jfSentQ_({ po:r.po||j.po, jobSite:r.jobSite||j.jobSite, how:'picture', to:'', at }); jfSentFlush_();
+  r.sent=(Array.isArray(r.sent)?r.sent:[]).concat([{ how:'picture', to:'', at, by:(S.me&&S.me.name)||'' }]);
+  jfPaint_();
+}
+function jfPicToggle_(){ const j=jf; if(!j) return; j.showPic=!j.showPic; jfPaint_(); if(j.showPic) setTimeout(()=>{ const el=document.getElementById('jfPicImg'); if(el) el.scrollIntoView({block:'start'}); }, 60); }
+/* v192 - SEND THEM THE BREAKDOWN, from this phone's own share menu, texts or email app (nothing is sent by the office).
+   v193: the picture first; the words (texts, email copying the office) are the second way, and the only one on a phone that
+   cannot send a picture from the app */
 function jfSendHtml_(r){
   if(!r.msg) return '';                                   // an office from before v159 sends no breakdown to send
-  const j=jf, how=j&&j.sendHow, sent=Array.isArray(r.sent)?r.sent:[];
-  const done=sent.length?`<div class="small" style="margin:8px 0 0;color:var(--ok);font-weight:600">${sent.map(x=>`✓ ${x.how==='email'?'Emailed':'Texted'} to ${esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${x.by?' by '+esc(tdFirst(x.by)):''}`).join('<br>')}</div>`:'';
+  const j=jf, how=j&&j.sendHow, sent=Array.isArray(r.sent)?r.sent:[], pic=!!(r.bill) && jfCanPic_(), words=!pic || !!(j&&j.words);
+  const done=sent.length?`<div class="small" style="margin:8px 0 0;color:var(--ok);font-weight:600">${sent.map(x=>`✓ ${x.how==='picture'?'Sent the picture':(x.how==='email'?'Emailed':'Texted')+' to '+esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${x.by?' by '+esc(tdFirst(x.by)):''}`).join('<br>')}</div>`:'';
   if(how){ const isE=how==='email', v=isE?(r.email||''):(r.phone||'');
     return `<div class="card" style="margin:10px 0;padding:12px 14px;border-color:var(--accent)" id="jfSend">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">${isE?'EMAIL IT TO THEM':'TEXT IT TO THEM'}</div>
@@ -12136,10 +12244,15 @@ function jfSendHtml_(r){
       <p class="small muted" style="margin:4px 0 8px">Your ${isE?'email':'texts'} app opens with the breakdown and how to pay written in. Check it, then tap send. ${isE?'The office is copied on it.':'The office gets a copy.'}</p>
       <div class="row"><button class="secondary grow" onclick="jfSendOpen_('')">Cancel</button><button class="grow" onclick="jfSendGo_()">${isE?'✉️ Open my email':'💬 Open my texts'}</button></div>
     </div>`; }
+  const contact=[r.phone?'cell '+esc(r.phone):'', r.email?esc(r.email):''].filter(Boolean).join(' · ');
   return `<div class="card" style="margin:10px 0;padding:12px 14px" id="jfSend">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">SEND THEM THE BREAKDOWN</div>
-      <div class="row" style="margin-top:8px"><button class="secondary grow" onclick="jfSendOpen_('text')">💬 Text it</button><button class="secondary grow" onclick="jfSendOpen_('email')">✉️ Email it</button></div>
-      <p class="small muted" style="margin:6px 0 0">From your phone, with how to pay. The office gets a copy.</p>
+      ${pic?`<button style="width:100%;margin-top:8px" onclick="jfPicShare_()">📤 Send them the picture</button>
+        <p class="small muted" style="margin:6px 0 0">Pick Messages or email, then the customer${contact?` (${contact})`:''}. The card payment link goes with it. The office gets a copy.</p>
+        <p class="small" style="margin:6px 0 0"><a href="#" onclick="jfPicToggle_();return false" style="color:var(--accent2)">${j&&j.showPic?'Hide the picture':'👁 See the picture'}</a>${words?'':` · <a href="#" onclick="jf.words=true;jfPaint_();return false" style="color:var(--accent2)">Send it as words instead</a>`}</p>
+        ${j&&j.showPic?(j.picUrl?`<img id="jfPicImg" src="${j.picUrl}" alt="The picture they get" style="width:100%;margin-top:8px;border:1px solid var(--line);border-radius:12px">`:`<p class="small muted" id="jfPicImg">Making the picture…</p>`):''}`:''}
+      ${words?`<div class="row" style="margin-top:8px"><button class="secondary grow" onclick="jfSendOpen_('text')">💬 Text it</button><button class="secondary grow" onclick="jfSendOpen_('email')">✉️ Email it</button></div>
+        <p class="small muted" style="margin:6px 0 0">${pic?'As words, from your texts or email, with how to pay. ':'From your phone, with how to pay. '}The office gets a copy.</p>`:''}
       ${done}
     </div>`;
 }
@@ -12271,7 +12384,7 @@ async function jfSkipSet_(k, on){
 function jfSettingsHtml_(sp){
   return `<div class="card" style="margin:8px 0">
       <h3 style="margin-top:0">🏁 Invoices on the spot</h3>
-      <p class="small muted">When it's on, the crew get <b>🏁 Job finished</b> on the Clock screen. They check the parts (never a price) and the final invoice is built in QuickBooks in about half a minute. They show the customer what it's for - the labour, one materials line and the total, never a cost or the markup - with these pay details, or text or email it to them from their own phone. The office gets a copy of everything sent (on Today, and an email copy). You send the invoice from QuickBooks after you check it. Hours not approved yet go on it and are flagged to you on Today; no truck charge is added. A job you invoice yourself (milestones) is marked in its Job details.</p>
+      <p class="small muted">When it's on, the crew get <b>🏁 Job finished</b> on the Clock screen. They check the parts (never a price) and the final invoice is built in QuickBooks in about half a minute. They show the customer what it's for - the labour, one materials line and the total, never a cost or the markup - with these pay details, or send it from their own phone: a picture of it with the card link, or the words by text or email. The office gets a copy of everything sent (on Today, and an email copy). You send the invoice from QuickBooks after you check it. Hours not approved yet go on it and are flagged to you on Today; no truck charge is added. A job you invoice yourself (milestones) is marked in its Job details.</p>
       <label class="row" style="gap:10px;align-items:center;margin-top:8px"><input id="jfOn" type="checkbox" style="width:auto" ${sp.on?'checked':''}> <span><b>Switched ${sp.on?'on':'off'}</b> — tick to let the crew build it when they finish a job</span></label>
       <label>E-transfer to</label><input id="jfEt" type="email" value="${esc(sp.etransfer||'')}" autocomplete="off">
       <label>Card payment page (Helcim)</label><input id="jfCard" value="${esc(sp.card||'')}" spellcheck="false" autocomplete="off">
