@@ -69,12 +69,15 @@ var JF_ = {
   ANS_CUST: /\b(which|what)\s+(quickbooks\s+)?(customer|account)\b(?!['’]s)|\bbill[- ]?to\b|\bbilled\s+to\b|\b(bill|invoice)\s+(?:it|this(?:\s+one)?|them|him|her)\s+to\b|\binvoice\s+to\b|\bwho\s+(?:do|should|does|to|will|is)\b[^.?]{0,40}\b(bill|invoice|customer)\b/i,
   // v159 - on-the-spot calls from an older copy of the app are turned away with what to do (audit 3: a phone that had not
   // reloaded ran the morning's app - no "was", so a receipt on file twice was billed twice, and it said "send them your way")
-  MIN_APP: 192,
+  // v161 - 194: the app of 1 Dec draws the whole parts list on the picture (audit 4: the 30 Nov copy stopped after six lines)
+  // and says what it showed with the office's copy
+  MIN_APP: 194,
   OLD_APP: 'This phone is still running an older copy of the app. To update it: close the app completely, open it and wait 10 seconds, close it completely again, then open it once more and tap Job finished.',
-  OFFICE_COPY: 'admin@proes.ca'                                      // v159 - an emailed breakdown copies the office here
+  OFFICE_COPY: 'admin@proes.ca',                                     // v159 - an emailed breakdown copies the office here
+  DONE_DAYS: 30                                                      // v161 - a built invoice is kept this long (was 7), then swept
 };
 /* v159 - the actions a phone on an older copy of the app may not use (Code.gs doPost turns them away) */
-var JF_APP_ACTIONS_ = /^(jobFinishList|jobFinish|jobFinishAnswer|jobFinishHold|jobFinishClockOut|jfSent|jfDateToday)$/;
+var JF_APP_ACTIONS_ = /^(jobFinishList|jobFinish|jobFinishAnswer|jobFinishHold|jobFinishClockOut|jfDateToday)$/;   // v161 - jfSent is not here: a copy of what was sent is always taken
 function jfAppOk_(appV) { return (Number(appV) || 0) >= JF_.MIN_APP; }
 
 /* The job's hours are read once per request (a crew member's own request reads them for the permission check,
@@ -799,6 +802,18 @@ function jobFinishList_(user, p) {
   JF_HF_ = {}; JF_LOG_ = null;
   var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
   if (!po && !job) throw new Error('No job given.');
+  // v161 - AN INVOICE BUILT ALREADY OPENS AT ONCE (audit 4: opening it again first gathered the parts and the hours, which
+  // that screen never shows - about 20 seconds with the customer waiting). Paul, or anyone with hours on the job when it was
+  // built (kept with it), sees it straight away; anyone else gets the usual check. Gone from QuickBooks: the usual way below.
+  var kept = jfDoneGet_(po, job);
+  if (kept && kept.built) {
+    var mineK = user.role === 'admin' || (Array.isArray(kept.crew) && kept.crew.indexOf(lc_(user.email)) >= 0) || jfMayFinish_(user, po, job);
+    if (!mineK) throw new Error('Only the crew on this job, or Paul, can finish it.');
+    var outK = { po: po, jobSite: job || kept.jobSite, customer: kept.customer || job || kept.jobSite, on: jfOn_() };
+    if (po && jfPaulOnly_(po)) { outK.paulOnly = true; if (user.role !== 'admin') return outK; }
+    var liveK = jfLive_(po, job, kept);
+    if (liveK) { outK.done = jfView_(user, liveK); outK.quick = true; return outK; }
+  }
   if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
   var J = jfJob_(po, job), out = { po: po, jobSite: job || J.job, customer: J.contact || J.company || J.job, on: jfOn_() };
   // v158 - a job Paul invoices himself (milestones, R26172): never built on the spot - the crew are told only that
@@ -1176,8 +1191,26 @@ function jfPreview_(user, p) {
 
 /* ---------------- kept between taps ---------------- */
 function jfDoneGet_(po, job) { try { var v = PropertiesService.getScriptProperties().getProperty('jfDone_' + fdKey_(po, job)); var o = v ? JSON.parse(v) : null;
-  if (o && Date.now() - new Date(o.at).getTime() > 7 * 86400000) { PropertiesService.getScriptProperties().deleteProperty('jfDone_' + fdKey_(po, job)); return null; } return o; } catch (e) { return null; } }
-function jfDoneSet_(po, job, res) { try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(Object.assign(jfCrew_(res), { qbId: String(res.qbId || ''), builtTotal: res.total }))); } catch (e) {} }
+  if (o && Date.now() - new Date(o.at).getTime() > JF_.DONE_DAYS * 86400000) { PropertiesService.getScriptProperties().deleteProperty('jfDone_' + fdKey_(po, job)); return null; } return o; } catch (e) { return null; } }
+/* v161 - kept with it: who had hours on the job when it was built (crew), so opening it again needs no look at the
+ * timesheets (audit 4: about 20 seconds with a customer waiting). Never sent to the crew (jfCrew_ leaves it out). */
+function jfDoneSet_(po, job, res) { try {
+  var crew = []; try { (jfHoursOnFile_(po, job).entries || []).forEach(function (e) { var m = lc_(e.email); if (m && crew.indexOf(m) < 0) crew.push(m); }); } catch (eH) {}
+  PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(Object.assign(jfCrew_(res), { qbId: String(res.qbId || ''), builtTotal: res.total, crew: crew.slice(0, 20) }))); } catch (e) {} }
+/* v161 - THE KEPT RECORDS ARE SWEPT (audit 4: one per job built on the spot stayed in the office's storage for good once the
+ * job left Today). Once a day, from the five-minute timer: anything past JF_.DONE_DAYS goes. */
+function jfDoneSweep_() {
+  var c = CacheService.getScriptCache(); if (c.get('jfDoneSweep')) return 0;
+  c.put('jfDoneSweep', '1', 43200);
+  var props = PropertiesService.getScriptProperties(), all = props.getProperties(), n = 0;
+  Object.keys(all).forEach(function (k) {
+    if (k.indexOf('jfDone_') !== 0) return;
+    var o = null; try { o = JSON.parse(all[k]); } catch (e) {}
+    var t = o && o.at ? new Date(o.at).getTime() : NaN;
+    if (!o || isNaN(t) || Date.now() - t > JF_.DONE_DAYS * 86400000) { try { props.deleteProperty(k); n++; } catch (e) {} }
+  });
+  return n;
+}
 /* v157 - the built invoice as QuickBooks has it NOW: Paul may have changed it during his check, the customer may have
  * paid. The crew show the customer this total. Gone from QuickBooks -> forgotten here (the PO Log keeps its number, so
  * the job reads "already invoiced"); QuickBooks not answering -> as it was kept. */
@@ -1190,7 +1223,8 @@ function jfLive_(po, job, done) {
   var total = jfR2_(inv.TotalAmt), bal = inv.Balance == null ? total : jfR2_(inv.Balance), built = done.builtTotal != null ? Number(done.builtTotal) : Number(done.total);
   var o = Object.assign({}, done, { inv: String(inv.DocNumber || done.inv), total: total, balance: bal, paid: total > 0 && bal <= 0.005,
     voided: !(total > 0) && /void/i.test(String(inv.PrivateNote || '')), changed: Math.abs(total - built) > 0.005, builtTotal: built,
-    bill: jfBill_(inv) || done.bill || null });   // v159 - the breakdown as QuickBooks has it now (Paul may have changed it in his check)
+    bill: jfBill_(inv) || done.bill || null,   // v159 - the breakdown as QuickBooks has it now (Paul may have changed it in his check)
+    liveAt: new Date().toISOString(), txnDate: String(inv.TxnDate || '') });   // v161 - when QuickBooks was read, and the date it gave
   try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(o)); } catch (e) {}
   return o;
 }
@@ -1265,41 +1299,109 @@ function jfSettings_(user, p) {
   }
   if (ch.length) log_(user, 'jfSettings', '', '', ch.join(' · '));
   var pay = jfPay_();
-  return { on: jfOn_(), etransfer: pay.etransfer, card: pay.card };
+  return { on: jfOn_(), etransfer: pay.etransfer, card: pay.card, phones: jfSeenAll_(), minApp: JF_.MIN_APP };
+}
+/* v161 - WHICH COPY OF THE APP EACH PERSON'S PHONE RUNS (audit 4: the office was told on every call and kept none of it, so
+ * nobody could say whether a phone had updated before the switch goes on). One line a person, written when it changes and
+ * at most once an hour otherwise (the cache says when it was written last). */
+function jfSeen_(user, appV) {
+  var v = Number(appV) || 0; if (!v || !user || !user.email || user.email === 'system') return;
+  var c = CacheService.getScriptCache(), ck = 'appSeen_' + jfHash_(lc_(user.email));
+  if (c.get(ck) === String(v)) return;
+  PropertiesService.getScriptProperties().setProperty('APPV_' + lc_(user.email).slice(0, 80), JSON.stringify({ v: v, at: new Date().toISOString(), name: String(user.name || '').slice(0, 60) }));
+  c.put(ck, String(v), 3600);
+}
+function jfSeenAll_() {
+  var all = PropertiesService.getScriptProperties().getProperties(), out = [];
+  Object.keys(all).forEach(function (k) {
+    if (k.indexOf('APPV_') !== 0) return;
+    try { var o = JSON.parse(all[k]); out.push({ email: k.slice(5), name: o.name || '', v: Number(o.v) || 0, at: o.at || '', ok: (Number(o.v) || 0) >= JF_.MIN_APP }); } catch (e) {}
+  });
+  return out.sort(function (a, b) { return a.at < b.at ? 1 : -1; });
 }
 
-/* v159 - action "jfSent" { po, jobSite, how: 'text' | 'email', to, at } - the breakdown went to the customer from this
- * person's own phone (Paul, 30 Nov: "the crew can show or text/email the customer the breakdown ... As long as the office
- * gets a copy too and ensure that everything was done properly"). An email copies the office itself; for a text and for an
- * email alike the office keeps who, how, to whom, when and the very words: on the job (Today shows it under the invoice) and
- * in the Activity Log. Nothing is sent from here. The phone tells the office before it opens the texts or the email, and
- * tells it again later if there was no signal (at: the tap's time, so a repeat is kept once). */
+/* v159 - action "jfSent" { po, jobSite, how: 'text' | 'email' | 'picture', to, at, shown, copied } - the breakdown went to the
+ * customer from this person's own phone (Paul, 30 Nov: "the crew can show or text/email the customer the breakdown ... As long
+ * as the office gets a copy too and ensure that everything was done properly"). Nothing is sent from here.
+ * v161 (audit 4) - WHAT THE PHONE SHOWED, AS IT SHOWED IT. The office used to write its copy from its own last read of the
+ * invoice, so a change Paul made after the crew showed it went into the log as what the customer saw. The phone now sends
+ * the total, the lines and the very words (shown); an older copy of the app sends none, and then the office's own lines are
+ * kept and said to be. The time is when it was sent (at), and a copy that came late says so. A copy is never turned away for
+ * want of the job's record, nor because the shift moved off the job: it goes into the Activity Log whatever (audit 4: a
+ * refused copy was dropped from the phone with no word to anyone). For a picture the person picks who it goes to on their
+ * phone, so who got it cannot be known: the customer's cell copied for them to paste (copied) is said instead. */
+function jfShownIn_(s) {
+  if (!s || typeof s !== 'object') return null;
+  var t = function (v, n) { return String(v == null ? '' : v).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, n); };
+  var num = function (v) { if (v === '' || v == null) return null; var x = Number(v); return isFinite(x) ? jfR2_(x) : null; };
+  var lines = (Array.isArray(s.lines) ? s.lines : []).slice(0, 40).map(function (l) { l = l || {}; return { head: t(l.head, 160), amount: num(l.amount), desc: t(l.desc, 700) }; });
+  return { inv: t(s.inv, 20), total: num(s.total), owe: num(s.owe), paid: !!s.paid, sub: num(s.sub), gst: num(s.gst), lines: lines, words: t(s.words, 6000) };
+}
 function jfSent_(user, p) {
   p = p || {};
   var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
   if (!po && !job) throw new Error('No job given.');
-  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can do this.');
-  var done = jfDoneGet_(po, job);
-  if (!done || !done.built) throw new Error('No invoice was built on the spot for this job.');
-  // v160 - 'picture': the breakdown drawn as a picture and sent from the phone's share menu (the person picks who in their app)
+  var onJob = jfMayFinish_(user, po, job), done = jfDoneGet_(po, job), sh = jfShownIn_(p.shown);
   var how = p.how === 'email' ? 'email' : p.how === 'picture' ? 'picture' : 'text', to = String(p.to || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-  var at = (p.at && !isNaN(new Date(p.at))) ? new Date(p.at).toISOString() : new Date().toISOString(), who = user.name || user.email;
-  var list = Array.isArray(done.sent) ? done.sent : [];
+  var copied = String(p.copied || '').replace(/[^0-9+()\-.\s]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  var atD = (p.at && !isNaN(new Date(p.at))) ? new Date(p.at) : new Date();
+  if (atD.getTime() > Date.now() + 600000) atD = new Date();                    // a phone clock far ahead: now
+  var at = atD.toISOString(), who = user.name || user.email;
+  // the same copy told again (no signal the first time): kept once
+  var cache = null, dupKey = 'jfSent_' + jfHash_(lc_(user.email) + '|' + poKeyV_(po || job) + '|' + at + '|' + how + '|' + to);
+  try { cache = CacheService.getScriptCache(); if (cache.get(dupKey)) return { sent: (done && done.sent) || [], repeat: true }; } catch (e) {}
+  var list = done && Array.isArray(done.sent) ? done.sent : [];
   if (list.some(function (x) { return x.at === at && x.how === how && x.to === to && x.by === who; })) return { sent: list, repeat: true };
-  done.sent = list.concat([{ how: how, to: to, at: at, by: who, inv: String(done.inv || ''), total: done.total }]).slice(-10);
-  try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(done)); } catch (e) {}
-  var m = null; try { m = done.bill ? jfMsg_(done, who) : null; } catch (e) {}
-  // v160 - for a picture, what it shows line by line (the phone draws it from these same lines) and the words sent with it
-  var pic = how === 'picture' && done.bill ? (done.bill.lines || []).map(function (l) { return l.name + (l.labour ? ' ' + jfQ_(l.qty) + ' h x ' + jfMoney_(l.rate) : '') + ': ' + jfMoney_(l.amount); })
-      .concat(['Subtotal ' + jfMoney_(done.bill.sub) + ', GST ' + jfMoney_(done.bill.gst) + ', total ' + jfMoney_(done.bill.total)]).join('\n') : '';
-  var words = m ? (how === 'email' ? 'Subject: ' + m.subject + '\n' + m.email : how === 'picture' ? 'The picture shows:\n' + pic + '\nThe words sent with it:\n' + m.share : m.sms) : '';
-  try { log_(user, 'jfSent', job || done.jobSite || '', po, (how === 'picture' ? 'sent a picture of the breakdown of invoice #' + done.inv + ' (' + jfMoney_(done.total) + ') from their phone' + (to ? ' to ' + to : '') + '. '
-      : (how === 'email' ? 'emailed' : 'texted') + ' the breakdown of invoice #' + done.inv + ' (' + jfMoney_(done.total) + ') to '
-      + (to || (how === 'email' ? 'an address typed on the phone' : 'a number typed on the phone')) + (how === 'email' ? ', with a copy to ' + JF_.OFFICE_COPY : '') + '. The words:\n') + words); } catch (e) {}
+  var $ = jfMoney_, invNo = String((sh && sh.inv) || (done && done.inv) || ''), shownTotal = sh && sh.total != null ? sh.total : (done ? done.total : null);
+  var kept = !!(done && done.built && onJob);
+  if (kept) {
+    var ent = { how: how, to: to, at: at, by: who, inv: invNo, total: shownTotal };
+    if (copied) ent.copied = copied;
+    done.sent = list.concat([ent]).slice(-10);
+    try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(done)); } catch (e) {}
+  }
+  var body = '';
+  if (sh) {
+    var shownLines = sh.lines.map(function (l) { return l.head + ': ' + $(l.amount) + (l.desc ? '\n    ' + l.desc : ''); });
+    var tot = 'Subtotal ' + $(sh.sub) + ', GST ' + $(sh.gst) + ', total ' + $(sh.total)
+      + (sh.paid ? ', paid' : (sh.owe != null && sh.total != null && sh.owe < sh.total - 0.005 ? ', still owing ' + $(sh.owe) : ''));
+    body = how === 'picture' ? 'The picture showed:\n' + shownLines.concat([tot]).join('\n') + '\nThe words sent with it:\n' + sh.words : 'The words:\n' + sh.words;
+  } else {
+    // an older copy of the app said nothing of what it showed: the office's own lines for the invoice, said to be
+    var m = null; try { m = done && done.bill ? jfMsg_(done, who) : null; } catch (e) {}
+    var pic = how === 'picture' && done && done.bill ? (done.bill.lines || []).map(function (l) { return l.name + (l.labour ? ' ' + jfQ_(l.qty) + ' h x ' + jfMoney_(l.rate) : '') + ': ' + jfMoney_(l.amount); })
+        .concat(['Subtotal ' + jfMoney_(done.bill.sub) + ', GST ' + jfMoney_(done.bill.gst) + ', total ' + jfMoney_(done.bill.total)]).join('\n') : '';
+    body = m ? (how === 'email' ? 'The words:\nSubject: ' + m.subject + '\n' + m.email : how === 'picture' ? 'The picture showed:\n' + pic + '\nThe words sent with it:\n' + m.share : 'The words:\n' + m.sms) : '';
+    body += (body ? '\n' : '') + '(This copy of the app did not say what it showed: these are the office\'s own lines for the invoice when the copy came in.)';
+  }
+  var head = how === 'picture'
+    ? 'shared a picture of the breakdown of invoice #' + invNo + ' (' + $(shownTotal) + ') from their phone. They pick who it goes to on the phone, so the app cannot see who got it'
+      + (copied ? '; the customer\'s cell, ' + copied + ', was copied for them to paste' : '') + '.'
+    : (how === 'email' ? 'emailed' : 'texted') + ' the breakdown of invoice #' + invNo + ' (' + $(shownTotal) + ') to '
+      + (to || (how === 'email' ? 'an address typed on the phone' : 'a number typed on the phone')) + (how === 'email' ? ', with a copy to ' + JF_.OFFICE_COPY : '') + '.';
+  var notes = [], tz = Session.getScriptTimeZone() || 'America/Edmonton', lag = Date.now() - atD.getTime();
+  if (lag > 120000) notes.push('Sent ' + Utilities.formatDate(atD, tz, 'MMM d \'at\' h:mm a') + '; this copy reached the office ' + Utilities.formatDate(new Date(), tz, 'MMM d \'at\' h:mm a') + ', when the phone had signal.');
+  if (sh && done && done.total != null && shownTotal != null && Math.abs(Number(done.total) - shownTotal) > 0.005)
+    notes.push('QuickBooks read ' + $(done.total) + ' for this invoice when the office last looked: it changed after this phone showed it.');
+  if (!onJob) notes.push('This person has no hours on this job.');
+  if (!done || !done.built) notes.push('The office no longer keeps this job\'s on-the-spot record, so this copy is in the Activity Log only.');
+  try { log_(user, 'jfSent', job || (done && done.jobSite) || '', po, head + ' ' + body + (notes.length ? '\n(' + notes.join(' ') + ')' : '')); } catch (e) {}
+  try { if (cache) cache.put(dupKey, '1', 21600); } catch (e) {}
   try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {}
-  return { sent: done.sent };
+  return { sent: kept ? done.sent : list, kept: kept };
 }
 
+/* v161 - TODAY KEEPS THE NEW DATE (audit 4: after a reload the card said "dated Nov 28, the day it was built" again and offered
+ * the button again). Every place Today reads the date from says it: the invoice's Final drafts row, the office's copy of the
+ * QuickBooks invoices (read fresh here), and the kept record with when QuickBooks was read. */
+function jfDateRow_(po, job, no, inv, done) {
+  var date = String((inv && inv.TxnDate) || ''); if (!date) return;
+  try { qbInvoicesPost_({ email: 'system' }, { invoices: [inv], by: 'Date it today' }); } catch (eQ) {}
+  try { var sh = null; fdRows_().forEach(function (x) { if (fdFinal_(x) && String(x.inv) === String(no) && (!po || poKeyV_(x.po) === poKeyV_(po)) && x.invDate !== date) { sh = sh || fdTab_(); sh.getRange(x.row, 12).setValue(date); } }); } catch (eFd) {}
+  if (done) { try { var tot = jfR2_(inv.TotalAmt);
+    done.txnDate = date; done.liveAt = new Date().toISOString(); if (tot > 0) { done.total = tot; done.balance = inv.Balance == null ? tot : jfR2_(inv.Balance); }
+    PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(done)); } catch (eD) {} }
+}
 /* v159 - action "jfDateToday" (admins) { po, jobSite, inv } - Paul's rule (Oct 2026): an invoice is dated the day it is
  * actually sent. One built on the spot carries the day it was built, and the office sends it after checking it - so right
  * before he sends it, this dates it today and moves the due date with it (the customer's terms, else Net 30). Never once
@@ -1317,10 +1419,11 @@ function jfDateToday_(user, p) {
   if (String(inv.EmailStatus || 'NotSet') === 'EmailSent') throw new Error('QuickBooks says invoice #' + no + ' was sent already, so its date stays.');
   if (bal < total - 0.005) throw new Error('Invoice #' + no + ' has a payment on it, so its date stays.');
   var tz = Session.getScriptTimeZone() || 'America/Edmonton', today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  if (String(inv.TxnDate || '') === today) return { inv: no, date: today, same: true };
+  if (String(inv.TxnDate || '') === today) { jfDateRow_(po, job, no, inv, done); return { inv: no, date: today, same: true }; }
   var tv = String((inv.SalesTermRef && inv.SalesTermRef.value) || ''), term = JF_.TERMS[tv] != null ? tv : JF_.TERM_DEFAULT, due = jfAddDays_(today, JF_.TERMS[term]);
   var r = qboApi_('post', 'invoice', { Id: String(inv.Id), SyncToken: String(inv.SyncToken == null ? '0' : inv.SyncToken), sparse: true, TxnDate: today, DueDate: due });
   var back = (r && r.Invoice) || {};
+  jfDateRow_(po, job, no, back.Id ? back : Object.assign({}, inv, { TxnDate: today, DueDate: due }), done);
   try { log_(user, 'jfDateToday', job, po, 'invoice #' + no + ' dated ' + today + ' (was ' + (inv.TxnDate || '?') + '), due ' + due); } catch (e) {}
   try { CacheService.getScriptCache().remove(TODAY_.CACHE_KEY); } catch (e) {}
   return { inv: no, date: String(back.TxnDate || today), was: String(inv.TxnDate || ''), due: String(back.DueDate || due) };

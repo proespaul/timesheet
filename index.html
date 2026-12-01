@@ -552,7 +552,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 193;
+const APP_V = 194;   // v194 (1 Dec) - audit 4's fixes
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -3024,7 +3024,7 @@ async function statPayAuto_(){
   const y=new Date().getFullYear(), years=new Date().getMonth()===0?[y-1,y]:[y];
   const posted=[];
   for(const yr of years){
-    try{ const r=await api('statPayRun',{year:yr},{bg:true}); (r.posted||[]).forEach(x=>posted.push(x)); }
+    try{ const r=await api('statPayRun',{year:yr, auto:true},{bg:true, timeout:90000}); (r.posted||[]).forEach(x=>posted.push(x)); }   // v194 - the office runs it once a day (audit 4)
     catch(e){ try{ localStorage.removeItem(key); }catch(_){} return; }
   }
   if(!posted.length) return;
@@ -3898,9 +3898,10 @@ function openTodayDraft(k){
       : `<p>If it is still the initial draft at cost, correct it in QuickBooks, then build the final draft. Nothing is sent to the customer by either. The job turns <b>Invoiced</b> once the invoice has gone out, and <b>Closed</b> once it is paid.</p>`}
     ${sp?`<p class="small" style="margin:4px 0">🏁 ${esc(sp[0])}.</p>${sp.length>1?`<div class="banner offline" style="margin:6px 0">Check before you send it:<br>${sp.slice(1).map(x=>'⚠ '+esc(x)).join('<br>')}</div>`:''}`:''}
     ${sent.length?`<div class="card" style="margin:8px 0;padding:10px 12px"><div class="small muted" style="font-weight:800;letter-spacing:.04em">SENT TO THE CUSTOMER FROM THE CREW'S PHONE</div>
-      ${sent.map(x=>`<div class="small" style="margin-top:4px">📤 ${esc(x.by||'The crew')} ${x.how==='picture'?'sent the picture of the breakdown'+(x.to?' to '+esc(x.to):''):(x.how==='email'?'emailed':'texted')+' the breakdown to '+esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}</div>`).join('')}
-      <div class="small muted" style="margin-top:4px">${sent.some(x=>x.how==='picture')?'What the picture shows and the words sent with it are':'Every word sent is'} in the Activity Log${sent.some(x=>x.how==='email')?'; the emails also copied admin@proes.ca':''}.</div>
-      <button class="secondary" style="width:100%;margin-top:8px" onclick="closeSheetDom();jfOpenK_('${reg({ po:it.po||'', jobSite:it.name||'' })}')">🧾 See what the crew showed them</button></div>`:''}
+      ${sent.map(x=>{ const t=x.total!=null?Number(x.total):null, now=it.final&&it.final.total!=null?Number(it.final.total):null, moved=t!=null&&now!=null&&Math.abs(t-now)>0.005;
+        return `<div class="small" style="margin-top:4px">📤 ${esc(x.by||'The crew')} ${x.how==='picture'?'shared the picture':(x.how==='email'?'emailed':'texted')+' the breakdown to '+esc(x.to||'the customer')}${t!=null?' · <b>'+fd$(t)+'</b>':''} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${moved?` · <b style="color:var(--bad)">the invoice reads ${fd$(now)} now</b>`:''}</div>`; }).join('')}
+      <div class="small muted" style="margin-top:4px">${sent.some(x=>x.how==='picture')?"A picture goes from their own phone, so the app can't see who they picked. ":''}What each one showed, and every word sent, is in the Activity Log${sent.some(x=>x.how==='email')?'; the emails also copied admin@proes.ca':''}.</div>
+      <button class="secondary" style="width:100%;margin-top:8px" onclick="closeSheetDom();jfOpenK_('${reg({ po:it.po||'', jobSite:it.name||'' })}')">🧾 See the invoice now</button></div>`:''}
     ${sp && dated && dated<today?`<div class="card" style="margin:8px 0;padding:10px 12px" data-jfdate="${esc(dk)}"><div class="small">📅 It is dated <b>${esc(tdShort(dated))}</b>, the day it was built. Your rule dates an invoice the day it is sent.</div>
       <button class="secondary" style="width:100%;margin-top:6px" onclick="jfDateToday_('${dk}',this)">📅 Date it today, ${esc(tdShort(today))} — right before you send it</button></div>`:''}
     ${it.final&&it.final.qbAt&&it.final.total!=null?`<p class="small">Total in QuickBooks <b>$${Number(it.final.total).toLocaleString('en-CA',{minimumFractionDigits:2,maximumFractionDigits:2})}</b> with GST, as QuickBooks had it at ${esc(fdWhen(it.final.qbAt)||it.final.qbAt)}.</p>`:''}
@@ -4787,12 +4788,13 @@ async function reqInvoice(pk,stage,btn){
     // when the PO Log has none), so the build looks for the right invoice
     const qbHint = stage==='final' ? String(ref.qb || fdQbGet_(fdKey(ref.po||'', ref.jobSite)) || '') : '';
     const r=await api('invoiceRequest',{po:ref.po||'', jobSite:ref.jobSite, stage:stage, ...(qbHint?{qb:qbHint}:{})},{timeout:90000});
+    // v192 - an invoice built on the spot is final already: the office refuses a second markup (audit 3). v194 - and an
+    // initial draft too (audit 4), whichever button asked
+    if(r && r.refused && r.spot){ btn.textContent='✓ Already final — built on the spot'; btn.disabled=true; toast((r.note||'It is final already')+'.', 8000); return; }
     // v144 - Build Final Draft starts Claude too (its own routine, script v117). Say plainly when it
     // did NOT start: until v144 this said "requested" while nothing ever built it, and invoice 195
     // was tapped three times before anyone found nothing had reached QuickBooks.
     if(stage==='final'){
-      // v192 - an invoice built on the spot is final already: the office refuses a second markup (audit 3)
-      if(r && r.refused && r.spot){ btn.textContent='✓ Already final — built on the spot'; btn.disabled=true; toast((r.note||'It is final already')+'.', 8000); return; }
       const ok=!!(r&&r.fired), busy=!!(r&&r.already);
       if(ok || busy){
         // v145 - the button now reports the answer itself (see fdWatch): no more "go and look in QuickBooks".
@@ -5255,6 +5257,8 @@ async function invListSave(){
   try{
     const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true},{timeout:90000});
     ilShelfAfter_(r);
+    // v194 - a job invoiced on the spot gets no initial draft (audit 4): its invoice is final already
+    if(r&&r.refused){ invList=null; closeSheet(); toast(String(r.note||'This job already has its invoice').replace(/[.\s]+$/,'')+'.', 9000); return; }
     if(r&&r.already){ toast('Not started: '+String(r.note||'another build is running').replace(/[.\s]+$/,'')+'.', 9000); btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.snap=invSnap_(L); return; }   // v175
     delete (S._fdQb||{})[fdKey(L.ref.po||'', L.ref.jobSite)];   // v175 - an invoice is on its way: ask again next time
     invList=null; closeSheet();
@@ -11627,7 +11631,18 @@ function jfDoneKeep_(po, site, r){
   try{ const m=jfDoneMap_(); m[jfDoneKey_(po,site)]={ inv:r.inv, total:r.total, paid:!!r.paid, voided:!!r.voided, at:r.at||new Date().toISOString() };   // v191 - voided
     const ks=Object.keys(m); if(ks.length>30) ks.sort((a,b)=>String(m[a].at)<String(m[b].at)?-1:1).slice(0,ks.length-30).forEach(k=>delete m[k]);
     localStorage.setItem('jfDone', JSON.stringify(m)); }catch(e){}
+  jfResKeep_(po, site, r);
 }
+/* v194 - THE WHOLE SCREEN KEPT ON THIS PHONE (audit 4: opening a built invoice again took about 20 seconds with the customer
+   waiting). It opens at once from this copy, then QuickBooks is checked and the screen follows any change; nothing is sent
+   until that check is back. With no signal it opens from this copy, and says so. Eight jobs, a week. */
+function jfResMap_(){ try{ return JSON.parse(localStorage.getItem('jfRes')||'{}')||{}; }catch(e){ return {}; } }
+function jfResKeep_(po, site, r){
+  try{ const m=jfResMap_(); m[jfDoneKey_(po,site)]={ at:new Date().toISOString(), res:r };
+    const ks=Object.keys(m); if(ks.length>8) ks.sort((a,b)=>String(m[a].at)<String(m[b].at)?-1:1).slice(0,ks.length-8).forEach(k=>delete m[k]);
+    localStorage.setItem('jfRes', JSON.stringify(m)); }catch(e){}
+}
+function jfResLocal_(po, site){ const v=jfResMap_()[jfDoneKey_(po,site)]; return v && v.res && v.res.built && Date.now()-new Date(v.at).getTime()<7*86400000 ? v : null; }
 function jfDoneLocal_(po, site){ const v=jfDoneMap_()[jfDoneKey_(po,site)]; return v && Date.now()-new Date(v.at).getTime()<7*86400000 ? v : null; }
 
 /* the Clock screen: on a customer's job, and the last customer job of the past two days once clocked out */
@@ -11718,19 +11733,24 @@ function jfMineIn_(L, c, r){
 function jfClockFailed_(){ if(jf && jf.stage==='clock') jf=null; }
 function jfOpenK_(k){ const ref=dereg(k); if(ref) jfOpen_(ref.po||'', ref.jobSite||''); }
 function jfOpen_(po, site){
-  if(!S.online) return toast('Needs a connection.');
+  const kept=jfResLocal_(po, site);
+  if(!S.online && !kept) return toast('Needs a connection.');
   navPush(); navSelf(()=>jfOpen_(po, site));
   jf={ po, jobSite:site, customer:site, stage:'load', reqId:'' };
-  jfPaint_(); jfLoad_();
+  if(kept){ jf.res=kept.res; jf.stage='result'; jf.customer=kept.res.customer||site; jf.stale=kept.at; }   // v194 - at once (audit 4)
+  jfPaint_();
+  if(S.online) jfLoad_();
 }
 async function jfLoad_(){
   const j=jf; if(!j) return;
-  j.stage='load'; j.note=''; jfPaint_();
+  const quiet=j.stage==='result' && !!j.stale;   // v194 - shown already from this phone's copy: checked without a wait screen
+  if(!quiet){ j.stage='load'; j.note=''; jfPaint_(); }
   try{
     const L=await api('jobFinishList',{ po:j.po, jobSite:j.jobSite },{timeout:90000});
     if(jf!==j) return;
+    j.stale=null; j.staleErr='';
     jfTake_(j, L);
-  }catch(e){ if(jf!==j) return; j.stage='error'; j.err=e.message; }
+  }catch(e){ if(jf!==j) return; if(quiet) j.staleErr=e.message||'No answer'; else { j.stage='error'; j.err=e.message; } }
   jfPaint_();
 }
 function jfTake_(j, L){
@@ -12051,7 +12071,7 @@ function jfRetry_(){ const j=jf; if(!j) return; const a=j.res&&j.res.answer;
   if(j.items){ j.stage='parts'; jfBuildGo_(); } else jfLoad_(); }   // the same request id: never a second invoice
 function jfResultHtml_(j){
   const r=j.res||{}, admin=!!(S.me && S.me.role==='admin');
-  if(r.built) return jfBuiltHtml_(r, admin);
+  if(r.built) return jfStaleHtml_(j)+jfBuiltHtml_(r, admin);
   const box=(icon, title, text, btns)=>`<div class="center" style="margin:8px 0 4px"><div style="font-size:2.4rem">${icon}</div><h3 style="margin:6px 0">${esc(title)}</h3></div>
     <p>${esc(text||'')}</p>${btns||''}`;
   const close=`<button class="${r.failed||r.busy?'secondary':''}" style="width:100%;margin-top:8px" onclick="closeSheet()">${r.failed||r.busy?'Close':'OK'}</button>`;
@@ -12071,6 +12091,12 @@ function jfResultHtml_(j){
   if(r.stopped && r.forPaul) return box('📨','Sent to Paul', (r.reason||'Paul will finish this invoice.')+' There is no total to show the customer yet.', close);
   if(r.stopped) return box('🕓','Not built', r.reason, close);
   return box('🕓','Not built', r.reason||'', close);
+}
+/* v194 - opened from this phone's copy: checking it, or (no signal, no answer) as it was then */
+function jfStaleHtml_(j){
+  if(!j || !j.stale) return '';
+  if(jfChecking_(j)) return `<p class="small muted" style="margin:0 0 6px">⏳ Checking QuickBooks for changes…</p>`;
+  return `<div class="banner offline" style="margin:0 0 6px">📶 ${S.online?"Couldn't check QuickBooks just now":'No signal'}: this is the invoice as it was on ${esc(fmtDay(j.stale))} at ${esc(fmtTime(j.stale))}.</div>`;
 }
 function jfOwing_(r){ const t=Number(r.total)||0, b=Number(r.balance); return (r.balance!=null && isFinite(b) && b>=0 && b<t-0.005) ? b : t; }   // v190 - part paid: what is left
 function jfCard_(){ const r=jf&&jf.res, u=r&&r.pay&&r.pay.card; if(u) window.open(u,'_blank'); }
@@ -12142,7 +12168,10 @@ function jfPicDraw_(r, logo){
   const font=(wt,px)=>{ g.font=wt+' '+px+'px '+Z.font; };
   const spaced=on=>{ try{ g.letterSpacing=on?'3px':'0px'; }catch(e){} };
   const wrap=(t,maxW)=>{ const out=[]; let line='';
-    String(t||'').split(/\s+/).filter(Boolean).forEach(w=>{ const tl=line?line+' '+w:w; if(!line || g.measureText(tl).width<=maxW) line=tl; else { out.push(line); line=w; } });
+    const words=[]; String(t||'').split(/\s+/).filter(Boolean).forEach(w=>{                // v194 - a word wider than the line is broken
+      while(g.measureText(w).width>maxW && w.length>1){ let k=w.length-1; while(k>1 && g.measureText(w.slice(0,k)).width>maxW) k--; words.push(w.slice(0,k)); w=w.slice(k); }
+      words.push(w); });
+    words.forEach(w=>{ const tl=line?line+' '+w:w; if(!line || g.measureText(tl).width<=maxW) line=tl; else { out.push(line); line=w; } });
     if(line) out.push(line); return out; };
   const text=(t,x0,yb,color,align)=>{ if(!draw) return; g.fillStyle=color; g.textAlign=align||'left'; g.fillText(t,x0,yb); };
   const rr=(x0,y0,w,h,rad)=>{ g.beginPath(); g.moveTo(x0+rad,y0); g.arcTo(x0+w,y0,x0+w,y0+h,rad); g.arcTo(x0+w,y0+h,x0,y0+h,rad); g.arcTo(x0,y0+h,x0,y0,rad); g.arcTo(x0,y0,x0+w,y0,rad); g.closePath(); };
@@ -12156,12 +12185,15 @@ function jfPicDraw_(r, logo){
     if(logo){ const sz=230; if(draw) g.drawImage(logo,(W-sz)/2,y,sz,sz); y+=sz+6; }
     else { font(800,56); text('PRO Electrical Services',W/2,y+56,Z.navy,'center'); y+=80; }
     font(500,32); text('proes.ca',W/2,y+32,Z.muted,'center'); y+=32+36;
-    // the total, as the blue card on the screen
-    const top=y, h0=(part||r.paid)?410:356;
+    // the total, as the blue card on the screen. v194 - as tall as the customer's name needs (audit 4: a name on two lines
+    // pushed "Still owing" off the bottom of the card)
+    font(500,38); let who=wrap('GST included'+(r.customer?' · '+r.customer:''),W-2*P-96);
+    if(who.length>3){ who=who.slice(0,3); who[2]=who[2].replace(/\s*\S*$/,'')+'…'; }
+    const top=y, h0=356+50*(who.length-1)+((part||r.paid)?54:0);
     if(draw){ const gr=g.createLinearGradient(P,top,W-P,top+h0); gr.addColorStop(0,Z.navy); gr.addColorStop(1,Z.accent); g.fillStyle=gr; rr(P,top,W-2*P,h0,44); g.fill(); }
     y=top+50; font(800,34); spaced(true); text('INVOICE #'+String(r.inv||''),W/2,y+34,'rgba(255,255,255,.85)','center'); spaced(false);
     y+=34+26; font(800,132); text(fd$(total),W/2,y+118,'#ffffff','center'); y+=118+34;
-    font(500,38); wrap('GST included'+(r.customer?' · '+r.customer:''),W-2*P-96).slice(0,2).forEach(t=>{ text(t,W/2,y+38,'rgba(255,255,255,.92)','center'); y+=50; });
+    font(500,38); who.forEach(t=>{ text(t,W/2,y+38,'rgba(255,255,255,.92)','center'); y+=50; });
     if(r.paid){ font(800,40); text('Paid. Thank you!',W/2,y+46,'#ffffff','center'); }
     else if(part){ font(800,40); text('Still owing '+fd$(owe),W/2,y+46,'#ffffff','center'); }
     y=top+h0+32;
@@ -12170,7 +12202,8 @@ function jfPicDraw_(r, logo){
         const head=l.labour ? l.name+' · '+jfNum_(l.qty)+' h × '+m(l.rate) : (Math.abs((Number(l.qty)||1)-1)>1e-6 ? l.name+' · '+jfNum_(l.qty)+' × '+m(l.rate) : l.name);
         row(head, m(l.amount));
         const pv=i>0?b.lines[i-1]:null, words=l.desc && !(pv && pv.desc===l.desc) ? l.desc : '';
-        if(words){ font(400,34); wrap(words, inner).slice(0,6).forEach(t=>{ text(t,P+IN,y+34,Z.muted); y+=46; }); y+=4; }
+        if(words){ font(400,34); let ws=wrap(words, inner); if(ws.length>40){ ws=ws.slice(0,40); ws[39]=ws[39].replace(/\s*\S*$/,'')+' …'; }
+          ws.forEach(t=>{ text(t,P+IN,y+34,Z.muted); y+=46; }); y+=4; }   // v194 - the whole description (audit 4: it stopped after 6 lines)
         sep();
       });
       row('Subtotal', m(b.sub)); sep(); row('GST', m(b.gst)); sep(); row('Total', m(b.total!=null?b.total:total), true);
@@ -12215,19 +12248,39 @@ function jfPicPrep_(){
 function jfCanPic_(){ try{ return !!(navigator.share && navigator.canShare && navigator.canShare({ files:[new File([new Blob(['x'])],'x.jpg',{type:'image/jpeg'})] })); }catch(e){ return false; } }
 async function jfPicShare_(){
   const j=jf, r=j&&j.res; if(!r||!r.msg) return;
+  if(jfChecking_(j)) return toast('Checking QuickBooks for changes first. A moment.', 3000);   // v194 - opened from this phone's copy
   let blob=j.picBlob; if(!blob){ try{ blob=await jfPicMake_(r); j.picBlob=blob; }catch(e){} }
   if(!blob){ j.words=true; jfPaint_(); return toast('The picture could not be made. Text or email it as words below.', 6000); }
   const file=new File([blob], 'PRO-invoice-'+String(r.inv||'')+'.jpg', { type:'image/jpeg' });
   const data={ files:[file], title:r.msg.shareTitle||'', text:r.msg.share||'' };
   if(!(navigator.share && navigator.canShare && navigator.canShare(data))){ j.words=true; jfPaint_(); return toast('This phone cannot send a picture from the app. Text or email it as words instead.', 6000); }
-  try{ await navigator.share(data); }
-  catch(e){ if(e && e.name==='AbortError') return; toast('Sharing did not open: '+((e&&e.message)||e), 6000); return; }
+  const shown=jfShown_(r, 'picture');   // v194 - what it shows goes with the office's copy (audit 4: the office wrote its own)
+  // the share menu first, on the tap itself (a phone opens it only right after a tap); then the customer's cell goes on the
+  // clipboard, to paste in Messages (v194 - audit 4: a share menu can't be given a number, so the crew typed it)
+  const sharing=navigator.share(data);
+  let copied='';
+  if(r.phone){ try{ navigator.clipboard.writeText(String(r.phone)).then(()=>{ copied=String(r.phone); }, ()=>{}); }catch(e){} }
+  try{ await sharing; }
+  catch(e){ if(e && e.name==='AbortError') return; console.warn('[jfShare]', e);
+    return toast("The share menu didn't open. Tap Send them the picture again, or send it as words below.", 7000); }   // v194 - plain words
   // the office's copy (kept on this phone until the office has it)
   const at=new Date().toISOString();
-  jfSentQ_({ po:r.po||j.po, jobSite:r.jobSite||j.jobSite, how:'picture', to:'', at }); jfSentFlush_();
-  r.sent=(Array.isArray(r.sent)?r.sent:[]).concat([{ how:'picture', to:'', at, by:(S.me&&S.me.name)||'' }]);
+  jfSentQ_({ po:r.po||j.po, jobSite:r.jobSite||j.jobSite, how:'picture', to:'', at, shown, copied }); jfSentFlush_();
+  r.sent=(Array.isArray(r.sent)?r.sent:[]).concat([{ how:'picture', to:'', at, by:(S.me&&S.me.name)||'', total:shown.total, copied }]);
   jfPaint_();
 }
+/* v194 - WHAT THIS PHONE SHOWED, sent with the office's copy (audit 4: the office wrote its copy from its own last read of the
+   invoice, so a change made after the crew showed it went into the log as what the customer saw): the total, each line as
+   the picture or the words had it, and the very words sent */
+function jfShown_(r, how){
+  const b=r.bill||{lines:[]}, m=r.msg||{}, total=Number(b.total!=null?b.total:r.total)||0;
+  const head=l=> l.labour ? l.name+' '+jfNum_(l.qty)+' h x '+fd$(l.rate) : (Math.abs((Number(l.qty)||1)-1)>1e-6 ? l.name+' '+jfNum_(l.qty)+' x '+fd$(l.rate) : l.name);
+  return { inv:String(r.inv||''), total, owe:jfOwing_(r), paid:!!r.paid, sub:b.sub, gst:b.gst,
+    lines:(b.lines||[]).map((l,i)=>{ const pv=i>0?b.lines[i-1]:null; return { head:head(l), amount:l.amount, desc:l.desc && !(pv && pv.desc===l.desc) ? l.desc : '' }; }),
+    words: how==='picture' ? (m.share||'') : how==='email' ? 'Subject: '+(m.subject||'')+'\n'+(m.email||'') : (m.sms||'') };
+}
+/* v194 - opened from this phone's own copy and not checked with QuickBooks yet: nothing is sent until it is */
+function jfChecking_(j){ return !!(j && j.stale && S.online && !j.staleErr); }
 function jfPicToggle_(){ const j=jf; if(!j) return; j.showPic=!j.showPic; jfPaint_(); if(j.showPic) setTimeout(()=>{ const el=document.getElementById('jfPicImg'); if(el) el.scrollIntoView({block:'start'}); }, 60); }
 /* v192 - SEND THEM THE BREAKDOWN, from this phone's own share menu, texts or email app (nothing is sent by the office).
    v193: the picture first; the words (texts, email copying the office) are the second way, and the only one on a phone that
@@ -12235,7 +12288,8 @@ function jfPicToggle_(){ const j=jf; if(!j) return; j.showPic=!j.showPic; jfPain
 function jfSendHtml_(r){
   if(!r.msg) return '';                                   // an office from before v159 sends no breakdown to send
   const j=jf, how=j&&j.sendHow, sent=Array.isArray(r.sent)?r.sent:[], pic=!!(r.bill) && jfCanPic_(), words=!pic || !!(j&&j.words);
-  const done=sent.length?`<div class="small" style="margin:8px 0 0;color:var(--ok);font-weight:600">${sent.map(x=>`✓ ${x.how==='picture'?'Sent the picture':(x.how==='email'?'Emailed':'Texted')+' to '+esc(x.to||'the customer')} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${x.by?' by '+esc(tdFirst(x.by)):''}`).join('<br>')}</div>`:'';
+  const done=sent.length?`<div class="small" style="margin:8px 0 0;color:var(--ok);font-weight:600">${sent.map(x=>`✓ ${x.how==='picture'?'Shared the picture':(x.how==='email'?'Emailed':'Texted')+' to '+esc(x.to||'the customer')}${x.total!=null?' · '+fd$(x.total):''} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${x.by?' by '+esc(tdFirst(x.by)):''}`).join('<br>')}</div>`:'';
+  const chk=jfChecking_(j), dis=chk?' disabled':'';
   if(how){ const isE=how==='email', v=isE?(r.email||''):(r.phone||'');
     return `<div class="card" style="margin:10px 0;padding:12px 14px;border-color:var(--accent)" id="jfSend">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">${isE?'EMAIL IT TO THEM':'TEXT IT TO THEM'}</div>
@@ -12247,11 +12301,13 @@ function jfSendHtml_(r){
   const contact=[r.phone?'cell '+esc(r.phone):'', r.email?esc(r.email):''].filter(Boolean).join(' · ');
   return `<div class="card" style="margin:10px 0;padding:12px 14px" id="jfSend">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">SEND THEM THE BREAKDOWN</div>
-      ${pic?`<button style="width:100%;margin-top:8px" onclick="jfPicShare_()">📤 Send them the picture</button>
-        <p class="small muted" style="margin:6px 0 0">Pick Messages or email, then the customer${contact?` (${contact})`:''}. The card payment link goes with it. The office gets a copy.</p>
+      ${chk?`<p class="small muted" style="margin:6px 0 0">⏳ Checking QuickBooks for changes before anything is sent…</p>`:''}
+      ${pic?`<button style="width:100%;margin-top:8px" onclick="jfPicShare_()"${dis}>📤 Send them the picture</button>
+        <p class="small muted" style="margin:6px 0 0">${r.phone?`Pick Messages, then paste their number in the To box: it is copied for you when you tap (${esc(r.phone)}). Or pick your email app${r.email?' ('+esc(r.email)+')':''}.`
+          :`Pick Messages or your email app, then the customer${contact?` (${contact})`:''}.`} The card payment link goes with it, and the office gets a copy.</p>
         <p class="small" style="margin:6px 0 0"><a href="#" onclick="jfPicToggle_();return false" style="color:var(--accent2)">${j&&j.showPic?'Hide the picture':'👁 See the picture'}</a>${words?'':` · <a href="#" onclick="jf.words=true;jfPaint_();return false" style="color:var(--accent2)">Send it as words instead</a>`}</p>
         ${j&&j.showPic?(j.picUrl?`<img id="jfPicImg" src="${j.picUrl}" alt="The picture they get" style="width:100%;margin-top:8px;border:1px solid var(--line);border-radius:12px">`:`<p class="small muted" id="jfPicImg">Making the picture…</p>`):''}`:''}
-      ${words?`<div class="row" style="margin-top:8px"><button class="secondary grow" onclick="jfSendOpen_('text')">💬 Text it</button><button class="secondary grow" onclick="jfSendOpen_('email')">✉️ Email it</button></div>
+      ${words?`<div class="row" style="margin-top:8px"><button class="secondary grow" onclick="jfSendOpen_('text')"${dis}>💬 Text it</button><button class="secondary grow" onclick="jfSendOpen_('email')"${dis}>✉️ Email it</button></div>
         <p class="small muted" style="margin:6px 0 0">${pic?'As words, from your texts or email, with how to pay. ':'From your phone, with how to pay. '}The office gets a copy.</p>`:''}
       ${done}
     </div>`;
@@ -12263,13 +12319,14 @@ function jfSendOpen_(how){
 }
 function jfSendGo_(){
   const j=jf, r=j&&j.res; if(!r||!r.msg) return;
+  if(jfChecking_(j)) return toast('Checking QuickBooks for changes first. A moment.', 3000);
   const how=j.sendHow==='email'?'email':'text', to=val('jfSendTo').trim();
   if(how==='email' && !/^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$/.test(to)) return toast('Type their email address.');
   if(how==='text' && String(to).replace(/\D/g,'').length<7) return toast('Type their cell number.');
-  const at=new Date().toISOString();
+  const at=new Date().toISOString(), shown=jfShown_(r, how);   // v194 - what it says goes with the office's copy (audit 4)
   // the office's copy first: kept on this phone until the office has it (no signal now: it goes when there is)
-  jfSentQ_({ po:r.po||j.po, jobSite:r.jobSite||j.jobSite, how, to, at }); jfSentFlush_();
-  r.sent=(Array.isArray(r.sent)?r.sent:[]).concat([{ how, to, at, by:(S.me&&S.me.name)||'' }]);
+  jfSentQ_({ po:r.po||j.po, jobSite:r.jobSite||j.jobSite, how, to, at, shown }); jfSentFlush_();
+  r.sent=(Array.isArray(r.sent)?r.sent:[]).concat([{ how, to, at, by:(S.me&&S.me.name)||'', total:shown.total }]);
   j.sendHow=''; jfPaint_();
   const url = how==='email'
     ? 'mailto:'+to+'?cc='+encodeURIComponent(r.officeCopy||'admin@proes.ca')+'&subject='+encodeURIComponent(r.msg.subject||'')+'&body='+encodeURIComponent(r.msg.email||'')
@@ -12290,7 +12347,10 @@ async function jfSentFlush_(){
   try{
     for(const it of jfSentQGet_()){
       try{ await api('jfSent', it, { bg:true, timeout:45000 }); jfSentQSet_(jfSentQGet_().filter(x=>!same(x,it))); }
-      catch(e){ if(e && e.kind==='server'){ jfSentQSet_(jfSentQGet_().filter(x=>!same(x,it))); console.warn('[jfSent] refused:', e.message); } else break; }
+      catch(e){ if(e && e.kind==='server'){ jfSentQSet_(jfSentQGet_().filter(x=>!same(x,it))); console.warn('[jfSent] refused:', e.message);
+          // v194 - said, not dropped quietly (audit 4). The office takes every copy since v161, so this is something unusual
+          toast('The office could not file its copy of what you sent '+(it.po?'for '+it.po+' ':'')+'('+String(e.message||'').replace(/[.\s]+$/,'')+'). Tell Paul.', 10000); }
+        else break; }
     }
   } finally { _jfSentBusy=false; }
 }
@@ -12384,17 +12444,23 @@ async function jfSkipSet_(k, on){
 function jfSettingsHtml_(sp){
   return `<div class="card" style="margin:8px 0">
       <h3 style="margin-top:0">🏁 Invoices on the spot</h3>
-      <p class="small muted">When it's on, the crew get <b>🏁 Job finished</b> on the Clock screen. They check the parts (never a price) and the final invoice is built in QuickBooks in about half a minute. They show the customer what it's for - the labour, one materials line and the total, never a cost or the markup - with these pay details, or send it from their own phone: a picture of it with the card link, or the words by text or email. The office gets a copy of everything sent (on Today, and an email copy). You send the invoice from QuickBooks after you check it. Hours not approved yet go on it and are flagged to you on Today; no truck charge is added. A job you invoice yourself (milestones) is marked in its Job details.</p>
+      <p class="small muted">When it's on, the crew get <b>🏁 Job finished</b> on the Clock screen. They check the parts (never a price) and the final invoice is built in QuickBooks in about half a minute. They show the customer what it's for - the labour, one materials line and the total, never a cost or the markup - with these pay details, or send it from their own phone: a picture of it with the card link, or the words by text or email. The office keeps a copy of everything sent, on Today and in the Activity Log (an email also copies admin@proes.ca). You send the invoice from QuickBooks after you check it. Hours not approved yet go on it and are flagged to you on Today; no truck charge is added. A job you invoice yourself (milestones) is marked in its Job details.</p>
       <label class="row" style="gap:10px;align-items:center;margin-top:8px"><input id="jfOn" type="checkbox" style="width:auto" ${sp.on?'checked':''}> <span><b>Switched ${sp.on?'on':'off'}</b> — tick to let the crew build it when they finish a job</span></label>
       <label>E-transfer to</label><input id="jfEt" type="email" value="${esc(sp.etransfer||'')}" autocomplete="off">
       <label>Card payment page (Helcim)</label><input id="jfCard" value="${esc(sp.card||'')}" spellcheck="false" autocomplete="off">
       <button style="width:100%;margin-top:10px" onclick="jfSettingsSave_(this)">Save</button>
+      ${jfPhonesHtml_(sp)}
     </div>`;
+}
+/* v194 - each person's phone, the copy of the app it ran last (audit 4: nobody could tell whether a phone had updated) */
+function jfPhonesHtml_(sp){
+  const ph=Array.isArray(sp&&sp.phones)?sp.phones:[]; if(!ph.length) return '';
+  return `<div class="small" style="margin-top:12px"><b>Phones</b> · the app each one ran last${ph.map(x=>`<div style="margin-top:3px">${x.ok?'✅':'⚠️'} ${esc(x.name||x.email)} · app ${esc(String(x.v))} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${x.ok?'':' · updates itself on its next open'}</div>`).join('')}</div>`;
 }
 async function jfSettingsSave_(btn){
   const on=!!(document.getElementById('jfOn')||{}).checked, etransfer=val('jfEt').trim(), card=val('jfCard').trim();
   const was=!!(S._qbo && S._qbo.spot && S._qbo.spot.on);
-  if(on && !was && !confirm('Switch on invoices on the spot?\n\nThe crew will see 🏁 Job finished on the Clock screen, and the final invoice is built in QuickBooks when they tap it. They can show the customer what it is for, or text or email it from their own phone - the office gets a copy. You send the invoice from QuickBooks.')) return;
+  if(on && !was && !confirm('Switch on invoices on the spot?\n\nThe crew will see 🏁 Job finished on the Clock screen, and the final invoice is built in QuickBooks when they tap it. They can show the customer what it is for, or send it from their own phone as a picture (with the card link) or as words - the office keeps a copy. You send the invoice from QuickBooks.')) return;
   const label=btn.textContent; btn.disabled=true; btn.innerHTML='<span class="spin"></span>';
   try{ const r=await api('jfSettings',{ on, etransfer, card },{timeout:60000});
     S.config=S.config||{}; S.config.spot=!!r.on; saveBootCache();
