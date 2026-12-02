@@ -552,7 +552,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 194;   // v194 (1 Dec) - audit 4's fixes
+const APP_V = 195;   // v195 (2 Dec) - audit 5's fixes
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -2040,11 +2040,16 @@ function googleRetry(){
   toast(ok ? 'Pick the account you use for work.'
            : 'Google sign-in has not loaded yet. Give it a moment and try again.', 7000);
 }
-function signOut(){
+async function signOut(){
+  // v195 - the office's copies of what was sent go first, while this person is still the one signed in (a few seconds at most)
+  if (S.session && S.online && jfSentQGet_().length){ toast('Sending the office its copy of what you sent first…', 4000);
+    try{ await Promise.race([jfSentFlush_(), new Promise(res=>setTimeout(res, 8000))]); }catch(e){} }
   if (S.session) { try{ api('logout',{sessionToken:S.session.token}).catch(()=>{}); }catch(e){} } // best-effort server invalidation (async — .catch stops an unhandled rejection)
   S.idToken=null; S.session=null; S.me=null; S.booted=false;
   saveSession_(null);
   S.priceAll=null; try{ DB.setCache('priceAll', null).catch(()=>{}); }catch(e){}   // v156 - the costs leave the phone with the admin
+  try{ localStorage.removeItem('jfRes'); localStorage.removeItem('jfDone'); }catch(e){}   // v195 - and the invoices kept on it (audit 5)
+  jf=null;
   try{ google.accounts.id.disableAutoSelect(); }catch(e){}
   render();
   initAuth();
@@ -3121,7 +3126,8 @@ function todayRows(){
       s:`${(Number(i.hours)+Number(i.pending||0)).toFixed(1)} h${mj&&mj.worth?' · ~'+fm$(mj.worth)+' at your rates':''} · last on site ${tdShort(i.last)} · ${i.calOk?'nothing booked':'calendar not checked'}`, on:`openTodayBill('${k}')`}); });
   items.filter(i=>i.kind==='draft').forEach(i=>{ const k=reg(i);
     const sp=fdSpot_(i.final);   // v184 - built on the spot by the crew
-    rows.push({c:'b', k:'Finish the invoice', t:`${i.po} ${i.name}`, s:sp?`🏁 #${i.final.inv||i.qb} built on the spot${sp[0].replace(/^Built on the spot/,'')}${sp.length>1?' · ⚠ '+(sp.length-1)+' to check':''} · send it from QuickBooks`:i.final?`Final draft #${i.final.inv||i.qb} is built · send it from QuickBooks`:`Invoice #${i.qb} is in QuickBooks · the job is still In progress`, on:`openTodayDraft('${k}')`}); });
+    rows.push({c:'b', k:'Finish the invoice', t:`${i.po} ${i.name}`, s:sp&&i.final.gone?`🏁 #${i.final.inv||i.qb} built on the spot was ${i.final.gone} in QuickBooks · build a new one`   // v195 (audit 5)
+      :sp?`🏁 #${i.final.inv||i.qb} built on the spot${sp[0].replace(/^Built on the spot/,'')}${sp.length>1?' · ⚠ '+(sp.length-1)+' to check':''} · send it from QuickBooks`:i.final?`Final draft #${i.final.inv||i.qb} is built · send it from QuickBooks`:`Invoice #${i.qb} is in QuickBooks · the job is still In progress`, on:`openTodayDraft('${k}')`}); });
   items.filter(i=>i.kind==='book').forEach(i=>{ const k=reg(i);
     rows.push({c:'g', k:'Not booked', t:`${i.po} ${i.name}`, s:i.start?`Start date ${tdShort(i.start)} · no hours yet`:'In progress with no start date and no hours', on:`openTodayBook('${k}')`}); });
   return rows;
@@ -3886,13 +3892,15 @@ function openTodayDraft(k){
      initial parts list here (a final draft could only mark it up a second time; the office refuses it too). What the crew
      texted or emailed the customer from their phone is listed (the office's copy, every word in the Activity Log). Your rule
      dates an invoice the day it is sent: one built on an earlier day gets Date it today, for right before you send it. */
-  const sp=fdSpot_(it.final), sent=(it.final&&Array.isArray(it.final.sent))?it.final.sent:[];
+  const sp0=fdSpot_(it.final), gone=sp0&&it.final.gone?it.final.gone:'', sp=gone?null:sp0, sent=(it.final&&Array.isArray(it.final.sent))?it.final.sent:[];   // v195 - voided or deleted since: not this job's invoice any more (audit 5)
   const today=localDateStr(new Date()), dated=it.final&&it.final.invDate?String(it.final.invDate).slice(0,10):'';
   const dk=reg({ po:it.po, jobSite:it.name, inv:(it.final&&it.final.inv)||it.qb });
   sheet(`<h2>${esc(it.name)}</h2>
-    <p class="small muted" style="margin-top:-4px">${esc(it.po)} · invoice #${esc(it.qb)} in QuickBooks · the job is still <b>In progress</b></p>
+    <p class="small muted" style="margin-top:-4px">${esc(it.po)} · invoice #${esc(it.qb)} ${gone?'was '+esc(gone)+' in QuickBooks':'in QuickBooks'} · the job is still <b>In progress</b></p>
     ${sp
       ? `<p>Built on the spot${fdWhen(it.final.at)?' ('+esc(fdWhen(it.final.at))+')':''}, so it is <b>the final invoice already</b>, the markup on it. Check it, then send it from QuickBooks: the job turns <b>Invoiced</b> once it has gone out, and <b>Closed</b> once it is paid.</p>`
+      : gone
+      ? `<p>Invoice #${esc(it.final.inv||it.qb)} was built on the spot${fdWhen(it.final.at)?' ('+esc(fdWhen(it.final.at))+')':''}, then <b>${esc(gone)} in QuickBooks</b>, so it is not this job's invoice any more. Build a new one from the parts list: an initial draft, or a final draft straight from the list.</p>`
       : it.final
       ? `<p>The <b>final draft is built</b>${fdWhen(it.final.at)?' ('+esc(fdWhen(it.final.at))+')':''}. Send it from QuickBooks when you are ready: the job turns <b>Invoiced</b> once it has gone out, and <b>Closed</b> once it is paid.</p>`
       : `<p>If it is still the initial draft at cost, correct it in QuickBooks, then build the final draft. Nothing is sent to the customer by either. The job turns <b>Invoiced</b> once the invoice has gone out, and <b>Closed</b> once it is paid.</p>`}
@@ -3905,16 +3913,16 @@ function openTodayDraft(k){
     ${sp && dated && dated<today?`<div class="card" style="margin:8px 0;padding:10px 12px" data-jfdate="${esc(dk)}"><div class="small">📅 It is dated <b>${esc(tdShort(dated))}</b>, the day it was built. Your rule dates an invoice the day it is sent.</div>
       <button class="secondary" style="width:100%;margin-top:6px" onclick="jfDateToday_('${dk}',this)">📅 Date it today, ${esc(tdShort(today))} — right before you send it</button></div>`:''}
     ${it.final&&it.final.qbAt&&it.final.total!=null?`<p class="small">Total in QuickBooks <b>$${Number(it.final.total).toLocaleString('en-CA',{minimumFractionDigits:2,maximumFractionDigits:2})}</b> with GST, as QuickBooks had it at ${esc(fdWhen(it.final.qbAt)||it.final.qbAt)}.</p>`:''}
-    <p class="small muted" style="margin-top:-4px">QuickBooks is checked at 7 am, noon and 6 pm. Sent it and don't want to wait? Use the button at the bottom.</p>
-    ${sp?'':`<button ${it.final?'class="secondary" ':''}style="width:100%;margin-top:6px" data-fd="${esc(fdKey(it.po,it.name))}" onclick="reqInvoice('${pk}','final',this)">✅ Build final draft</button>
+    ${gone?'':`<p class="small muted" style="margin-top:-4px">QuickBooks is checked at 7 am, noon and 6 pm. Sent it and don't want to wait? Use the button at the bottom.</p>`}
+    ${sp||gone?'':`<button ${it.final?'class="secondary" ':''}style="width:100%;margin-top:6px" data-fd="${esc(fdKey(it.po,it.name))}" onclick="reqInvoice('${pk}','final',this)">✅ Build final draft</button>
     <p class="small muted" data-fdnote="${esc(fdKey(it.po,it.name))}" style="margin:6px 0 0"></p>`}
     ${miQuickBox(pk)}
-    ${sp?'':`<button class="secondary" style="width:100%;margin-top:6px" onclick="openInvoiceList('${pk}')">🧾 Parts list (initial draft)</button>`}
+    ${sp?'':`<button ${gone?'':'class="secondary" '}style="width:100%;margin-top:6px" onclick="openInvoiceList('${pk}')">🧾 Parts list (initial draft)</button>`}
     <button class="secondary" style="width:100%;margin-top:6px" onclick="openJobAll('${pk}')">📋 Job details</button>
     <button class="secondary" style="width:100%;margin-top:6px" onclick="todayHide('${hk}')">Not yet — hide it for 2 weeks</button>
-    <button class="secondary" style="width:100%;margin-top:6px" onclick="jobMarkSent('${reg({jobSite:it.name, po:it.po, qb:it.qb, key:it.key})}',this)">📤 I've sent it — mark the job Invoiced</button>
+    ${gone?'':`<button class="secondary" style="width:100%;margin-top:6px" onclick="jobMarkSent('${reg({jobSite:it.name, po:it.po, qb:it.qb, key:it.key})}',this)">📤 I've sent it — mark the job Invoiced</button>`}
     <button class="ghost" style="width:100%;margin-top:2px" onclick="closeSheet()">Close</button>`);
-  if(!sp) fdPeek(it.po, it.name);
+  if(!sp && !gone) fdPeek(it.po, it.name);
   miQuickLoad(pk);
 }
 /* v192 - dated the day it is sent (Paul's rule, Oct 2026): the office dates it today in QuickBooks and moves the due date with
@@ -4791,6 +4799,8 @@ async function reqInvoice(pk,stage,btn){
     // v192 - an invoice built on the spot is final already: the office refuses a second markup (audit 3). v194 - and an
     // initial draft too (audit 4), whichever button asked
     if(r && r.refused && r.spot){ btn.textContent='✓ Already final — built on the spot'; btn.disabled=true; toast((r.note||'It is final already')+'.', 8000); return; }
+    // v195 - built on the spot, then voided or deleted in QuickBooks: nothing for a final draft alone to finish (audit 5)
+    if(r && r.refused && r.gone){ btn.textContent='Nothing to finish — build a new one'; btn.disabled=true; toast((r.note||'There is no draft to finish')+'.', 9000); return; }
     // v144 - Build Final Draft starts Claude too (its own routine, script v117). Say plainly when it
     // did NOT start: until v144 this said "requested" while nothing ever built it, and invoice 195
     // was tapped three times before anyone found nothing had reached QuickBooks.
@@ -11628,6 +11638,7 @@ function jfTier_(c){ return c<1000?43:c<5000?36:c<10000?30:20; }   // the office
 function jfDoneMap_(){ try{ return JSON.parse(localStorage.getItem('jfDone')||'{}')||{}; }catch(e){ return {}; } }
 function jfDoneKey_(po, site){ return String(po||'').toUpperCase()+'|'+lc(site); }
 function jfDoneKeep_(po, site, r){
+  if(r && r.built && !r.checkedAt) r.checkedAt=new Date().toISOString();   // v195 - an office answer is QuickBooks as it is now (an older copy says its own time)
   try{ const m=jfDoneMap_(); m[jfDoneKey_(po,site)]={ inv:r.inv, total:r.total, paid:!!r.paid, voided:!!r.voided, at:r.at||new Date().toISOString() };   // v191 - voided
     const ks=Object.keys(m); if(ks.length>30) ks.sort((a,b)=>String(m[a].at)<String(m[b].at)?-1:1).slice(0,ks.length-30).forEach(k=>delete m[k]);
     localStorage.setItem('jfDone', JSON.stringify(m)); }catch(e){}
@@ -11637,12 +11648,30 @@ function jfDoneKeep_(po, site, r){
    waiting). It opens at once from this copy, then QuickBooks is checked and the screen follows any change; nothing is sent
    until that check is back. With no signal it opens from this copy, and says so. Eight jobs, a week. */
 function jfResMap_(){ try{ return JSON.parse(localStorage.getItem('jfRes')||'{}')||{}; }catch(e){ return {}; } }
+/* v195 - ONLY WHAT THE CUSTOMER MAY SEE IS KEPT, AND ONLY FOR WHOEVER IS SIGNED IN (audit 5: Paul's copy held the parts cost and
+   the markup %, it stayed after he signed out, and on a shared phone the next person could open it with no signal). Paul's own
+   figures come back with the office's answer, a second after it opens. Cleared at sign-out. */
+const JF_KEEP_=['po','jobSite','customer','built','inv','total','pay','at','by','balance','paid','voided','changed','bill','phone','email','sent','msg','officeCopy','checkedAt'];
 function jfResKeep_(po, site, r){
-  try{ const m=jfResMap_(); m[jfDoneKey_(po,site)]={ at:new Date().toISOString(), res:r };
+  try{ const m=jfResMap_(), me=lc(S.me&&S.me.email), o={}; if(!me || !r) return;
+    JF_KEEP_.forEach(k=>{ if(r[k]!==undefined) o[k]=r[k]; });
+    m[jfDoneKey_(po,site)]={ at:new Date().toISOString(), who:me, res:o };
     const ks=Object.keys(m); if(ks.length>8) ks.sort((a,b)=>String(m[a].at)<String(m[b].at)?-1:1).slice(0,ks.length-8).forEach(k=>delete m[k]);
     localStorage.setItem('jfRes', JSON.stringify(m)); }catch(e){}
 }
-function jfResLocal_(po, site){ const v=jfResMap_()[jfDoneKey_(po,site)]; return v && v.res && v.res.built && Date.now()-new Date(v.at).getTime()<7*86400000 ? v : null; }
+function jfResLocal_(po, site){ const v=jfResMap_()[jfDoneKey_(po,site)], me=lc(S.me&&S.me.email);
+  return v && v.res && v.res.built && me && v.who===me && Date.now()-new Date(v.at).getTime()<7*86400000 ? v : null; }
+/* v195 - the office says this job has no built invoice now (deleted in QuickBooks), or turned this person away: forgotten here */
+function jfResForget_(po, site){
+  try{ const k=jfDoneKey_(po,site), m=jfResMap_(); if(m[k]){ delete m[k]; localStorage.setItem('jfRes', JSON.stringify(m)); }
+    const d=jfDoneMap_(); if(d[k]){ delete d[k]; localStorage.setItem('jfDone', JSON.stringify(d)); } }catch(e){}
+}
+/* v195 - copies kept by the app of 1 Dec (no owner, Paul's with his costs in them) are dropped at start-up */
+function jfResTidy_(){
+  try{ const m=jfResMap_(); let ch=false;
+    Object.keys(m).forEach(k=>{ const v=m[k]; if(!v || !v.who || !v.res || v.res.partsCost!=null || v.res.pct!=null){ delete m[k]; ch=true; } });
+    if(ch) localStorage.setItem('jfRes', JSON.stringify(m)); }catch(e){}
+}
 function jfDoneLocal_(po, site){ const v=jfDoneMap_()[jfDoneKey_(po,site)]; return v && Date.now()-new Date(v.at).getTime()<7*86400000 ? v : null; }
 
 /* the Clock screen: on a customer's job, and the last customer job of the past two days once clocked out */
@@ -11737,28 +11766,38 @@ function jfOpen_(po, site){
   if(!S.online && !kept) return toast('Needs a connection.');
   navPush(); navSelf(()=>jfOpen_(po, site));
   jf={ po, jobSite:site, customer:site, stage:'load', reqId:'' };
-  if(kept){ jf.res=kept.res; jf.stage='result'; jf.customer=kept.res.customer||site; jf.stale=kept.at; }   // v194 - at once (audit 4)
+  if(kept){ jf.res=kept.res; jf.stage='result'; jf.customer=kept.res.customer||site; jf.stale=kept.res.checkedAt||kept.at; }   // v194 - at once (audit 4); v195 - as QuickBooks had it then
   jfPaint_();
   if(S.online) jfLoad_();
 }
 async function jfLoad_(){
-  const j=jf; if(!j) return;
-  const quiet=j.stage==='result' && !!j.stale;   // v194 - shown already from this phone's copy: checked without a wait screen
+  const j=jf; if(!j || j.checking) return;   // v195 - one check at a time
+  // v194 - a built invoice on the screen is checked without a wait screen. v195 - j.checking says a check is ON ITS WAY (audit 5:
+  // it was worked out from the signal, so with the signal back and nothing asked, every Send waited for ever)
+  const quiet=j.stage==='result' && !!(j.res && j.res.built);
   if(!quiet){ j.stage='load'; j.note=''; jfPaint_(); }
+  else { j.checking=true; j.staleErr=''; jfPaint_(); }
   try{
     const L=await api('jobFinishList',{ po:j.po, jobSite:j.jobSite },{timeout:90000});
     if(jf!==j) return;
-    j.stale=null; j.staleErr='';
+    j.checking=false; j.stale=null; j.staleErr='';
     jfTake_(j, L);
-  }catch(e){ if(jf!==j) return; if(quiet) j.staleErr=e.message||'No answer'; else { j.stage='error'; j.err=e.message; } }
+  }catch(e){ if(jf!==j) return; j.checking=false;
+    // v195 - the office answered NO to this person for this job (audit 5: the phone went on showing its own copy, Send on): the
+    // copy goes, and the answer is shown. No answer at all: the copy stays on the screen, said to be unchecked.
+    if(e && e.kind==='server'){ jfResForget_(j.po, j.jobSite); j.res=null; j.stale=null; j.stage='error'; j.err=e.message; }
+    else if(quiet){ j.staleErr=e.message||'No answer'; if(!j.stale) j.stale=(j.res&&j.res.checkedAt)||new Date().toISOString(); }
+    else { j.stage='error'; j.err=e.message; } }
   jfPaint_();
 }
 function jfTake_(j, L){
   j.list=L; j.customer=L.customer||j.customer;
+  if(!(L.done && L.done.built)) jfResForget_(j.po, j.jobSite);   // v195 - no built invoice for this job now: nothing to open from here
   if(L.done){ j.res=L.done; j.stage='result'; if(L.done.built) jfDoneKeep_(j.po, j.jobSite, L.done); }
   else if(L.paulOnly){ j.res={ stopped:true, paulOnly:true, reason:'Paul invoices this job himself, so it is not invoiced on the spot.' }; j.stage='result'; }   // v191
   else if(!L.on){ j.res={ off:true, reason:'Invoices on the spot are switched off. Paul builds this one.' }; j.stage='result'; }
-  else if(L.already){ j.res={ already:true, inv:L.already.inv, reason:'This job already has invoice #'+L.already.inv+' in QuickBooks. Paul will finish it.' }; j.stage='result'; }
+  else if(L.already){ const g=L.already.gone||'', no=String(L.already.inv||'').split(/[^0-9A-Za-z-]+/).filter(Boolean).pop()||L.already.inv;   // v195 - voided or deleted since (audit 5)
+    j.res={ already:true, gone:g, inv:L.already.inv, reason:g ? 'Invoice #'+no+' for this job was '+g+' in QuickBooks. Paul will invoice it again.' : 'This job already has invoice #'+L.already.inv+' in QuickBooks. Paul will finish it.' }; j.stage='result'; }
   else { j.items=(L.items||[]).map(x=>Object.assign({}, x, { was:Number(x.qty)||0 })); j.added=[]; j.costs={}; (L.costs||[]).forEach(c=>{ j.costs[c.k]=c.unit; });
     // v191 - each row keeps what it showed (was): the office applies only a real change (audit 2)
     const w=L.waiting;   // v186 - Paul opens a waiting one with the quantities the crew confirmed
@@ -12077,7 +12116,7 @@ function jfResultHtml_(j){
   const close=`<button class="${r.failed||r.busy?'secondary':''}" style="width:100%;margin-top:8px" onclick="closeSheet()">${r.failed||r.busy?'Close':'OK'}</button>`;
   if(r.busy) return box('⏳','Being built right now', r.reason, `<button style="width:100%" onclick="jfRetry_()">Try again</button>`+close);
   if(r.failed) return box('📶',"Couldn't reach the office", r.reason, `<button style="width:100%" onclick="jfRetry_()">Try again</button>`+close);
-  if(r.already) return box('🧾','Already invoiced', r.reason, close);
+  if(r.already) return box('🧾', r.gone==='voided'?'Invoice voided':r.gone==='deleted'?'Invoice deleted':'Already invoiced', r.reason, close);
   if(r.off) return box('🔒','Not switched on', r.reason, close);
   // v191 - a job Paul invoices himself; a read that failed (try again); a tap that went to Paul (it is not "not built")
   if(r.paulOnly) return box('🔒', admin?'You invoice this one yourself':'Paul invoices this one', admin?'It is marked in Job details. Take the mark off there to build it here.':(r.reason||'Paul invoices this job himself.'), close);
@@ -12094,9 +12133,15 @@ function jfResultHtml_(j){
 }
 /* v194 - opened from this phone's copy: checking it, or (no signal, no answer) as it was then */
 function jfStaleHtml_(j){
-  if(!j || !j.stale) return '';
+  const r=j&&j.res; if(!r || !r.built) return '';
   if(jfChecking_(j)) return `<p class="small muted" style="margin:0 0 6px">⏳ Checking QuickBooks for changes…</p>`;
-  return `<div class="banner offline" style="margin:0 0 6px">📶 ${S.online?"Couldn't check QuickBooks just now":'No signal'}: this is the invoice as it was on ${esc(fmtDay(j.stale))} at ${esc(fmtTime(j.stale))}.</div>`;
+  // v195 - said whenever the screen is not QuickBooks as it is now (audit 5: the office's own copy, when QuickBooks did not
+  // answer it, came back looking checked)
+  const old=jfSendBlock_(j)==='old', when=r.checkedAt||j.stale;
+  const why=r.unchecked ? "QuickBooks didn't answer the office just now" : (j.stale && !S.online) ? 'No signal'
+    : j.stale ? "Couldn't reach the office just now" : old ? 'Not checked with QuickBooks lately' : '';
+  if(!why) return '';
+  return `<div class="banner offline" style="margin:0 0 6px">📶 ${why}: this is the invoice as it was ${esc(jfWhen_(when))}.${old?' You can show it. Sending waits until the phone has checked it again.':''}${S.online?` <a href="#" onclick="jfLoad_();return false" style="color:inherit;font-weight:700;white-space:nowrap">Check again</a>`:''}</div>`;
 }
 function jfOwing_(r){ const t=Number(r.total)||0, b=Number(r.balance); return (r.balance!=null && isFinite(b) && b>=0 && b<t-0.005) ? b : t; }   // v190 - part paid: what is left
 function jfCard_(){ const r=jf&&jf.res, u=r&&r.pay&&r.pay.card; if(u) window.open(u,'_blank'); }
@@ -12248,26 +12293,30 @@ function jfPicPrep_(){
 function jfCanPic_(){ try{ return !!(navigator.share && navigator.canShare && navigator.canShare({ files:[new File([new Blob(['x'])],'x.jpg',{type:'image/jpeg'})] })); }catch(e){ return false; } }
 async function jfPicShare_(){
   const j=jf, r=j&&j.res; if(!r||!r.msg) return;
-  if(jfChecking_(j)) return toast('Checking QuickBooks for changes first. A moment.', 3000);   // v194 - opened from this phone's copy
+  if(jfSendWait_(j)) return;   // v194 - opened from this phone's copy; v195 - and only a copy checked with QuickBooks lately (audit 5)
   let blob=j.picBlob; if(!blob){ try{ blob=await jfPicMake_(r); j.picBlob=blob; }catch(e){} }
   if(!blob){ j.words=true; jfPaint_(); return toast('The picture could not be made. Text or email it as words below.', 6000); }
   const file=new File([blob], 'PRO-invoice-'+String(r.inv||'')+'.jpg', { type:'image/jpeg' });
   const data={ files:[file], title:r.msg.shareTitle||'', text:r.msg.share||'' };
   if(!(navigator.share && navigator.canShare && navigator.canShare(data))){ j.words=true; jfPaint_(); return toast('This phone cannot send a picture from the app. Text or email it as words instead.', 6000); }
   const shown=jfShown_(r, 'picture');   // v194 - what it shows goes with the office's copy (audit 4: the office wrote its own)
-  // the share menu first, on the tap itself (a phone opens it only right after a tap); then the customer's cell goes on the
-  // clipboard, to paste in Messages (v194 - audit 4: a share menu can't be given a number, so the crew typed it)
-  const sharing=navigator.share(data);
-  let copied='';
-  if(r.phone){ try{ navigator.clipboard.writeText(String(r.phone)).then(()=>{ copied=String(r.phone); }, ()=>{}); }catch(e){} }
+  // v194 - the customer's cell goes on the clipboard, to paste in Messages (audit 4: a share menu can't be given a number).
+  // v195 - FIRST, on the tap itself, while the app still has the screen (audit 5: started after the share menu, a copy can be
+  // refused, and nothing said so); then the share menu, still on the tap (a phone opens it only right after one)
+  const phone=String(r.phone||''); let copyP=Promise.resolve(false);
+  if(phone){ try{ copyP=navigator.clipboard.writeText(phone).then(()=>true, ()=>false); }catch(e){ copyP=Promise.resolve(false); } }
+  let sharing; try{ sharing=navigator.share(data); }catch(e){ sharing=Promise.reject(e); }
   try{ await sharing; }
   catch(e){ if(e && e.name==='AbortError') return; console.warn('[jfShare]', e);
     return toast("The share menu didn't open. Tap Send them the picture again, or send it as words below.", 7000); }   // v194 - plain words
+  const copied=(await Promise.race([copyP, new Promise(res=>setTimeout(()=>res(false), 2000))])) ? phone : '';
+  j.copyFail=phone && !copied ? phone : '';   // v195 - said on the screen, with the number to type
   // the office's copy (kept on this phone until the office has it)
   const at=new Date().toISOString();
   jfSentQ_({ po:r.po||j.po, jobSite:r.jobSite||j.jobSite, how:'picture', to:'', at, shown, copied }); jfSentFlush_();
   r.sent=(Array.isArray(r.sent)?r.sent:[]).concat([{ how:'picture', to:'', at, by:(S.me&&S.me.name)||'', total:shown.total, copied }]);
   jfPaint_();
+  if(j.copyFail) toast('Their number did not copy on this phone. Type it in the To box: '+j.copyFail, 9000);
 }
 /* v194 - WHAT THIS PHONE SHOWED, sent with the office's copy (audit 4: the office wrote its copy from its own last read of the
    invoice, so a change made after the crew showed it went into the log as what the customer saw): the total, each line as
@@ -12275,12 +12324,37 @@ async function jfPicShare_(){
 function jfShown_(r, how){
   const b=r.bill||{lines:[]}, m=r.msg||{}, total=Number(b.total!=null?b.total:r.total)||0;
   const head=l=> l.labour ? l.name+' '+jfNum_(l.qty)+' h x '+fd$(l.rate) : (Math.abs((Number(l.qty)||1)-1)>1e-6 ? l.name+' '+jfNum_(l.qty)+' x '+fd$(l.rate) : l.name);
-  return { inv:String(r.inv||''), total, owe:jfOwing_(r), paid:!!r.paid, sub:b.sub, gst:b.gst,
+  return { inv:String(r.inv||''), total, owe:jfOwing_(r), paid:!!r.paid, sub:b.sub, gst:b.gst, checkedAt:r.checkedAt||'',   // v195 - when QuickBooks had it so
     lines:(b.lines||[]).map((l,i)=>{ const pv=i>0?b.lines[i-1]:null; return { head:head(l), amount:l.amount, desc:l.desc && !(pv && pv.desc===l.desc) ? l.desc : '' }; }),
     words: how==='picture' ? (m.share||'') : how==='email' ? 'Subject: '+(m.subject||'')+'\n'+(m.email||'') : (m.sms||'') };
 }
-/* v194 - opened from this phone's own copy and not checked with QuickBooks yet: nothing is sent until it is */
-function jfChecking_(j){ return !!(j && j.stale && S.online && !j.staleErr); }
+/* v194 - opened from this phone's own copy and not checked with QuickBooks yet: nothing is sent until it is. v195 - only while a
+   check is really on its way (audit 5) */
+function jfChecking_(j){ return !!(j && j.checking); }
+/* v195 - A COPY IS SENT ONLY WHEN QUICKBOOKS WAS READ FOR IT LATELY (audit 5: with no signal the phone could send its own copy up
+   to 7 days old). Half an hour covers the usual case: built, then the signal drops before it is sent. Older, it is shown, and
+   sent once the phone has checked it again. '' = it may be sent; 'checking'; 'old'. */
+const JF_SEND_FRESH=30*60000;
+function jfCheckedMs_(r){ const t=new Date((r&&r.checkedAt)||0).getTime(); return t>0?t:0; }
+function jfSendBlock_(j){
+  const r=j&&j.res; if(!r) return 'old';
+  if(j.checking) return 'checking';
+  return Date.now()-jfCheckedMs_(r) > JF_SEND_FRESH ? 'old' : '';
+}
+function jfWhen_(iso){ const d=iso?new Date(iso):null; return d && !isNaN(d) ? 'on '+fmtDay(iso)+' at '+fmtTime(iso) : 'a while ago'; }
+/* a tap on a send that has to wait: why, and the check is started when the phone can */
+function jfSendWait_(j){
+  const b=jfSendBlock_(j); if(!b) return false;
+  if(b==='old' && S.online) jfLoad_();
+  toast(b==='old' && !S.online ? 'No signal. This copy was last checked with QuickBooks '+jfWhen_(j.res&&j.res.checkedAt)+'. It can be sent once the phone has checked it again.'
+    : 'Checking QuickBooks for changes first. A moment.', b==='old' && !S.online ? 8000 : 3000);
+  return true;
+}
+/* v195 - the check starts by itself when the signal comes back, or the app comes back to the screen (audit 5) */
+function jfRecheck_(){
+  const j=jf; if(!j || j.stage!=='result' || !j.res || !j.res.built || j.checking || !S.online) return;
+  if(j.stale || j.staleErr || j.res.unchecked || jfSendBlock_(j)==='old') jfLoad_();
+}
 function jfPicToggle_(){ const j=jf; if(!j) return; j.showPic=!j.showPic; jfPaint_(); if(j.showPic) setTimeout(()=>{ const el=document.getElementById('jfPicImg'); if(el) el.scrollIntoView({block:'start'}); }, 60); }
 /* v192 - SEND THEM THE BREAKDOWN, from this phone's own share menu, texts or email app (nothing is sent by the office).
    v193: the picture first; the words (texts, email copying the office) are the second way, and the only one on a phone that
@@ -12289,7 +12363,7 @@ function jfSendHtml_(r){
   if(!r.msg) return '';                                   // an office from before v159 sends no breakdown to send
   const j=jf, how=j&&j.sendHow, sent=Array.isArray(r.sent)?r.sent:[], pic=!!(r.bill) && jfCanPic_(), words=!pic || !!(j&&j.words);
   const done=sent.length?`<div class="small" style="margin:8px 0 0;color:var(--ok);font-weight:600">${sent.map(x=>`✓ ${x.how==='picture'?'Shared the picture':(x.how==='email'?'Emailed':'Texted')+' to '+esc(x.to||'the customer')}${x.total!=null?' · '+fd$(x.total):''} · ${esc(fmtDay(x.at))} ${esc(fmtTime(x.at))}${x.by?' by '+esc(tdFirst(x.by)):''}`).join('<br>')}</div>`:'';
-  const chk=jfChecking_(j), dis=chk?' disabled':'';
+  const blk=jfSendBlock_(j), chk=blk==='checking', dis=blk?' disabled':'';   // v195 - checking, or not checked lately (audit 5)
   if(how){ const isE=how==='email', v=isE?(r.email||''):(r.phone||'');
     return `<div class="card" style="margin:10px 0;padding:12px 14px;border-color:var(--accent)" id="jfSend">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">${isE?'EMAIL IT TO THEM':'TEXT IT TO THEM'}</div>
@@ -12301,10 +12375,12 @@ function jfSendHtml_(r){
   const contact=[r.phone?'cell '+esc(r.phone):'', r.email?esc(r.email):''].filter(Boolean).join(' · ');
   return `<div class="card" style="margin:10px 0;padding:12px 14px" id="jfSend">
       <div class="small muted" style="font-weight:800;letter-spacing:.04em">SEND THEM THE BREAKDOWN</div>
-      ${chk?`<p class="small muted" style="margin:6px 0 0">⏳ Checking QuickBooks for changes before anything is sent…</p>`:''}
+      ${chk?`<p class="small muted" style="margin:6px 0 0">⏳ Checking QuickBooks for changes before anything is sent…</p>`
+        :blk==='old'?`<p class="small muted" style="margin:6px 0 0">📶 Sending waits until the phone has checked QuickBooks again (last checked ${esc(jfWhen_(r.checkedAt))}).${S.online?` <a href="#" onclick="jfLoad_();return false" style="color:var(--accent2)">Check now</a>`:''}</p>`:''}
       ${pic?`<button style="width:100%;margin-top:8px" onclick="jfPicShare_()"${dis}>📤 Send them the picture</button>
         <p class="small muted" style="margin:6px 0 0">${r.phone?`Pick Messages, then paste their number in the To box: it is copied for you when you tap (${esc(r.phone)}). Or pick your email app${r.email?' ('+esc(r.email)+')':''}.`
           :`Pick Messages or your email app, then the customer${contact?` (${contact})`:''}.`} The card payment link goes with it, and the office gets a copy.</p>
+        ${j&&j.copyFail?`<div class="banner offline" style="margin:6px 0 0">⚠️ Their number did not copy on this phone. In Messages, type it in the To box: <b>${esc(j.copyFail)}</b></div>`:''}
         <p class="small" style="margin:6px 0 0"><a href="#" onclick="jfPicToggle_();return false" style="color:var(--accent2)">${j&&j.showPic?'Hide the picture':'👁 See the picture'}</a>${words?'':` · <a href="#" onclick="jf.words=true;jfPaint_();return false" style="color:var(--accent2)">Send it as words instead</a>`}</p>
         ${j&&j.showPic?(j.picUrl?`<img id="jfPicImg" src="${j.picUrl}" alt="The picture they get" style="width:100%;margin-top:8px;border:1px solid var(--line);border-radius:12px">`:`<p class="small muted" id="jfPicImg">Making the picture…</p>`):''}`:''}
       ${words?`<div class="row" style="margin-top:8px"><button class="secondary grow" onclick="jfSendOpen_('text')"${dis}>💬 Text it</button><button class="secondary grow" onclick="jfSendOpen_('email')"${dis}>✉️ Email it</button></div>
@@ -12319,7 +12395,7 @@ function jfSendOpen_(how){
 }
 function jfSendGo_(){
   const j=jf, r=j&&j.res; if(!r||!r.msg) return;
-  if(jfChecking_(j)) return toast('Checking QuickBooks for changes first. A moment.', 3000);
+  if(jfSendWait_(j)) return;   // v195 - checked with QuickBooks lately, or it waits (audit 5)
   const how=j.sendHow==='email'?'email':'text', to=val('jfSendTo').trim();
   if(how==='email' && !/^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$/.test(to)) return toast('Type their email address.');
   if(how==='text' && String(to).replace(/\D/g,'').length<7) return toast('Type their cell number.');
@@ -14971,8 +15047,9 @@ function forgotNudge(){
       <button class="secondary" style="width:100%;margin-top:8px" onclick="closeSheet()">I'm still working</button>
     </div>`);
 }
-window.addEventListener('online', ()=>{ S.online=true; render(); toast('Back online — syncing…'); flushQueue(); flushReceipts(); flushScans(); if(!S.onboard) loadOnboarding(); });
-window.addEventListener('offline', ()=>{ S.online=false; render(); sendCount_(); });
+window.addEventListener('online', ()=>{ S.online=true; render(); toast('Back online — syncing…'); flushQueue(); flushReceipts(); flushScans(); if(!S.onboard) loadOnboarding();
+  jfSentFlush_(); jfRecheck_(); });   // v195 - the office's copies, and the invoice on the screen checked (audit 5)
+window.addEventListener('offline', ()=>{ S.online=false; render(); sendCount_(); if(jf && jf.stage==='result') jfPaint_(); });
 /* v42 — a phone that was in a pocket does not fire 'online', and its 60-second timer was
    frozen with the screen. The moment the app is back in front: send whatever is waiting and,
    unless it was refreshed in the last minute, re-read the server so the screen is the truth. */
@@ -14987,7 +15064,7 @@ function wakeOffice_(){
   try{ fetch(CONFIG.APPS_SCRIPT_URL+'?wake=1', {mode:'no-cors', cache:'no-store'}).catch(()=>{}); }catch(e){}
 }
 wakeOffice_();
-document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible'){ wakeOffice_(); swUpdCheck_(); if(S._updReady) updReloadSoon_(); jfSentFlush_(); } });
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible'){ wakeOffice_(); swUpdCheck_(); if(S._updReady) updReloadSoon_(); jfSentFlush_(); S.online=navigator.onLine; jfRecheck_(); } });   // v195 - jfRecheck_
 /* v192 - A NEW VERSION LOADS ITSELF (audit 3: the app only updated on the second open after a change and never while it was
    left open, so a crew phone could run the morning's app all day). The service worker fetches a new version as soon as it is
    looked for, and takes over this page; the page then reloads - at a quiet moment: no pop-up open, nothing being typed,
@@ -15038,6 +15115,7 @@ if ('serviceWorker' in navigator){
 }
 
 async function start(){
+  try{ jfResTidy_(); }catch(e){}   // v195 - the kept invoices of 1 Dec (no owner, costs in Paul's) go (audit 5)
   // Restore the session so a returning user never sees the sign-in screen. 30 days on the server,
   // renewed on use — the only thing that should ever send somebody back to Google is a phone that
   // genuinely lost the token, and loadSession_ now checks both places it could be.

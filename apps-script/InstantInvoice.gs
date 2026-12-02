@@ -71,7 +71,9 @@ var JF_ = {
   // reloaded ran the morning's app - no "was", so a receipt on file twice was billed twice, and it said "send them your way")
   // v161 - 194: the app of 1 Dec draws the whole parts list on the picture (audit 4: the 30 Nov copy stopped after six lines)
   // and says what it showed with the office's copy
-  MIN_APP: 194,
+  // v162 - 195: the app of 2 Dec checks QuickBooks again when the signal comes back, sends only a copy checked lately and keeps
+  // no cost on the phone (audit 5)
+  MIN_APP: 195,
   OLD_APP: 'This phone is still running an older copy of the app. To update it: close the app completely, open it and wait 10 seconds, close it completely again, then open it once more and tap Job finished.',
   OFFICE_COPY: 'admin@proes.ca',                                     // v159 - an emailed breakdown copies the office here
   DONE_DAYS: 30                                                      // v161 - a built invoice is kept this long (was 7), then swept
@@ -728,7 +730,8 @@ function jfCrew_(r) {
   // long as the office gets a copy too") - the breakdown (bill: the invoice's own lines, never a cost or the markup), the
   // customer's phone and email to send it to, and what was sent already. forPaul, so the phone can say it was sent to Paul.
   ['built', 'already', 'stopped', 'busy', 'off', 'open', 'inv', 'total', 'reason', 'pay', 'at', 'by', 'balance', 'paid', 'voided', 'changed',
-   'forPaul', 'paulOnly', 'retry', 'bill', 'phone', 'email', 'sent'].forEach(function (k) { if (r[k] !== undefined) o[k] = r[k]; });
+   'forPaul', 'paulOnly', 'retry', 'bill', 'phone', 'email', 'sent', 'gone',
+   'checkedAt', 'unchecked'].forEach(function (k) { if (r[k] !== undefined) o[k] = r[k]; });   // v162 - when QuickBooks was read, and that it could not be (audit 5)
   if (r.crewReason) o.reason = r.crewReason;                        // a rate or an office error stays with Paul
   return o;
 }
@@ -825,7 +828,9 @@ function jobFinishList_(user, p) {
   if (prev) out.waiting = user.role === 'admin' ? { at: prev.at, by: prev.by, reason: prev.reason, question: prev.question || '', choices: prev.choices || [], items: prev.items || [], added: prev.added || [] }
                                                 : { at: prev.at, reason: prev.crewReason || 'Paul will finish this invoice.' };
   var done = jfLive_(po, job, jfDoneGet_(po, job)); if (done) out.done = jfView_(user, done);   // v157 - as QuickBooks has it now; v159 - with its breakdown
-  if (J.qb && !done) out.already = { inv: J.qb };
+  if (J.qb && !done) { out.already = { inv: J.qb };
+    // v162 - an invoice built on the spot that was deleted (or voided) in QuickBooks is not "already invoiced" (audit 5)
+    var goneL = ''; try { goneL = jfQbGone_(po, job, J.qb); } catch (eG) {} if (goneL) out.already.gone = goneL; }
   var parts = jfParts_(po, job);
   out.items = jfPublic_(parts.items); out.permit = parts.permits.length > 0;
   if (parts.dups.length) out.dupWarn = true;                          // v157 - a receipt that may be on file twice: Paul answers it first
@@ -956,7 +961,14 @@ function jfBuild_(user, po, job, p) {
   var J = jfJob_(po, job), crewName = user.name || user.email, me = lc_(user.email), admin = user.role === 'admin';
   job = job || J.job;
   var base = { po: po, jobSite: job, customer: J.contact || J.company || job };
-  if (J.qb) return Object.assign(base, { already: true, inv: J.qb, reason: 'This job already has invoice #' + J.qb + ' in QuickBooks. Paul will finish it.' });
+  if (J.qb) {
+    // v162 - one built on the spot and since voided or deleted in QuickBooks is said so (audit 5: "already has invoice #503" for
+    // an invoice that was gone). Paul invoices it again: nothing is built here.
+    var goneB = ''; try { goneB = jfQbGone_(po, job, J.qb); } catch (eG) {}
+    var lastNo = String(J.qb).split(/[^0-9A-Za-z-]+/).filter(String).pop() || J.qb;
+    return Object.assign(base, { already: true, inv: J.qb, gone: goneB || undefined,
+      reason: goneB ? 'Invoice #' + lastNo + ' for this job was ' + goneB + ' in QuickBooks. Paul will invoice it again.' : 'This job already has invoice #' + J.qb + ' in QuickBooks. Paul will finish it.' });
+  }
   // 0. v157 - a job not on the PO Log has no customer to bill: the name typed on the shift became a QuickBooks customer
   if (!J.onLog) {
     // v158 - unless the PO Log could not be read just now: said so, for them to try again (audit 2)
@@ -1196,7 +1208,55 @@ function jfDoneGet_(po, job) { try { var v = PropertiesService.getScriptProperti
  * timesheets (audit 4: about 20 seconds with a customer waiting). Never sent to the crew (jfCrew_ leaves it out). */
 function jfDoneSet_(po, job, res) { try {
   var crew = []; try { (jfHoursOnFile_(po, job).entries || []).forEach(function (e) { var m = lc_(e.email); if (m && crew.indexOf(m) < 0) crew.push(m); }); } catch (eH) {}
-  PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(Object.assign(jfCrew_(res), { qbId: String(res.qbId || ''), builtTotal: res.total, crew: crew.slice(0, 20) }))); } catch (e) {} }
+  var rec = Object.assign(jfCrew_(res), { qbId: String(res.qbId || ''), builtTotal: res.total, crew: crew.slice(0, 20) }); delete rec.unchecked; delete rec.checkedAt;
+  PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(rec)); } catch (e) {} }
+/* v162 - ONE CHANGE AT A TIME TO A KEPT RECORD (audit 5: a copy of what was sent that came in while the office was reading
+ * QuickBooks for the same job was written over, and dropped off Today's list; the Activity Log kept it). Each change reads the
+ * record again under the lock and changes only its own fields, so nothing another call wrote in the meantime is lost. A
+ * record that is gone stays gone. Answers the record as written, or null. */
+function jfDoneEdit_(po, job, fn) {
+  var key = 'jfDone_' + fdKey_(po, job), props = PropertiesService.getScriptProperties();
+  try {
+    return withLock_(function () {
+      var v = props.getProperty(key), cur = null; try { cur = v ? JSON.parse(v) : null; } catch (eP) {}
+      if (!cur) return null;
+      var nxt = fn(cur);
+      if (!nxt) return null;
+      delete nxt.unchecked; delete nxt.checkedAt;
+      props.setProperty(key, JSON.stringify(nxt));
+      return nxt;
+    });
+  } catch (e) { return null; }
+}
+/* v162 - AN INVOICE THAT IS GONE FROM QUICKBOOKS, OR VOIDED (audit 5: Build Initial Draft was refused for invoice #503 "built on
+ * the spot, so it is already the final invoice" after Paul had deleted it; Today still called it built). How QuickBooks has an
+ * invoice now: 'ok', 'voided', 'deleted' (not there), or 'unknown' (QuickBooks did not answer). By its id when the office has
+ * it, else by its number. Kept five minutes for Today; fresh when a button asks. */
+function jfVoided_(inv) { return !!inv && !(jfR2_(inv.TotalAmt) > 0) && /void/i.test(String(inv.PrivateNote || '')); }
+function jfInvState_(no, qbId, fresh) {
+  var id = String(qbId || '').replace(/\D/g, ''), dn = String(no || '').replace(/[^0-9A-Za-z-]/g, '');
+  if (!id && !dn) return 'unknown';
+  var ck = 'jfInvSt_' + (id ? 'i' + id : 'n' + dn), c = null;
+  try { c = CacheService.getScriptCache(); if (!fresh) { var was = c.get(ck); if (was) return was; } } catch (eC) {}
+  var st;
+  try {
+    var got = qboQuery_('select Id, DocNumber, TotalAmt, Balance, PrivateNote from Invoice where ' + (id ? "Id = '" + id + "'" : "DocNumber = '" + dn + "'")).Invoice || [];
+    st = !got.length ? 'deleted' : got.some(function (i) { return !jfVoided_(i); }) ? 'ok' : 'voided';
+  } catch (e) { return 'unknown'; }
+  try { if (c) c.put(ck, st, 300); } catch (eC2) {}
+  return st;
+}
+/* v162 - the job's invoice number on the PO Log, when it is an invoice built on the spot that has since been voided or deleted in
+ * QuickBooks: 'voided' or 'deleted', else ''. Only an on-the-spot invoice is looked up (its Final drafts row says so). */
+function jfQbGone_(po, job, qb) {
+  var nums = String(qb || '').split(/[^0-9A-Za-z-]+/).filter(String), no = nums.length ? nums[nums.length - 1] : '';
+  if (!no) return '';
+  var spot = ''; try { spot = fdSpotInv_(po, job, no); } catch (e) {}
+  if (!spot) return '';
+  var kd = null; try { kd = jfDoneGet_(po, job); } catch (e2) {}
+  var st = jfInvState_(no, kd && String(kd.inv) === String(no) ? kd.qbId : '', false);
+  return st === 'voided' || st === 'deleted' ? st : '';
+}
 /* v161 - THE KEPT RECORDS ARE SWEPT (audit 4: one per job built on the spot stayed in the office's storage for good once the
  * job left Today). Once a day, from the five-minute timer: anything past JF_.DONE_DAYS goes. */
 function jfDoneSweep_() {
@@ -1218,15 +1278,18 @@ function jfLive_(po, job, done) {
   if (!done || !done.built || !done.qbId) return done;
   var inv = null;
   try { inv = (qboQuery_("select * from Invoice where Id = '" + String(done.qbId).replace(/\D/g, '') + "'").Invoice || [])[0] || null; }
-  catch (e) { return done; }
+  // v162 - QuickBooks did not answer: the kept invoice, SAID to be unchecked, with when QuickBooks was last read (audit 5: the
+  // phone showed it as checked, and it could be sent)
+  catch (e) { return Object.assign({}, done, { unchecked: true, checkedAt: String(done.liveAt || done.at || '') }); }
   if (!inv) { try { PropertiesService.getScriptProperties().deleteProperty('jfDone_' + fdKey_(po, job)); } catch (e) {} return null; }
   var total = jfR2_(inv.TotalAmt), bal = inv.Balance == null ? total : jfR2_(inv.Balance), built = done.builtTotal != null ? Number(done.builtTotal) : Number(done.total);
-  var o = Object.assign({}, done, { inv: String(inv.DocNumber || done.inv), total: total, balance: bal, paid: total > 0 && bal <= 0.005,
-    voided: !(total > 0) && /void/i.test(String(inv.PrivateNote || '')), changed: Math.abs(total - built) > 0.005, builtTotal: built,
+  var live = { inv: String(inv.DocNumber || done.inv), total: total, balance: bal, paid: total > 0 && bal <= 0.005,
+    voided: jfVoided_(inv), changed: Math.abs(total - built) > 0.005, builtTotal: built,
     bill: jfBill_(inv) || done.bill || null,   // v159 - the breakdown as QuickBooks has it now (Paul may have changed it in his check)
-    liveAt: new Date().toISOString(), txnDate: String(inv.TxnDate || '') });   // v161 - when QuickBooks was read, and the date it gave
-  try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(o)); } catch (e) {}
-  return o;
+    liveAt: new Date().toISOString(), txnDate: String(inv.TxnDate || '') };   // v161 - when QuickBooks was read, and the date it gave
+  // v162 - only these fields change, on the record as it is NOW (audit 5: a copy filed during the read was written over)
+  var saved = jfDoneEdit_(po, job, function (cur) { return Object.assign(cur, live); });
+  return Object.assign({}, saved || done, live, { checkedAt: live.liveAt });
 }
 function jfWaitGet_(po, job) { try { var v = PropertiesService.getScriptProperties().getProperty(jfKey_(po, job)); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
 function jfWaitDrop_(po, job) { try { PropertiesService.getScriptProperties().deleteProperty(jfKey_(po, job)); } catch (e) {} }
@@ -1335,7 +1398,9 @@ function jfShownIn_(s) {
   var t = function (v, n) { return String(v == null ? '' : v).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, n); };
   var num = function (v) { if (v === '' || v == null) return null; var x = Number(v); return isFinite(x) ? jfR2_(x) : null; };
   var lines = (Array.isArray(s.lines) ? s.lines : []).slice(0, 40).map(function (l) { l = l || {}; return { head: t(l.head, 160), amount: num(l.amount), desc: t(l.desc, 700) }; });
-  return { inv: t(s.inv, 20), total: num(s.total), owe: num(s.owe), paid: !!s.paid, sub: num(s.sub), gst: num(s.gst), lines: lines, words: t(s.words, 6000) };
+  var ca = t(s.checkedAt, 40), caD = ca && !isNaN(new Date(ca)) ? new Date(ca) : null;   // v162 - when QuickBooks had it so (audit 5)
+  return { inv: t(s.inv, 20), total: num(s.total), owe: num(s.owe), paid: !!s.paid, sub: num(s.sub), gst: num(s.gst), lines: lines, words: t(s.words, 6000),
+           checkedAt: caD && caD.getTime() <= Date.now() + 600000 ? caD.toISOString() : '' };
 }
 function jfSent_(user, p) {
   p = p || {};
@@ -1357,8 +1422,15 @@ function jfSent_(user, p) {
   if (kept) {
     var ent = { how: how, to: to, at: at, by: who, inv: invNo, total: shownTotal };
     if (copied) ent.copied = copied;
-    done.sent = list.concat([ent]).slice(-10);
-    try { PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(done)); } catch (e) {}
+    // v162 - onto the record as it is NOW, under the lock (audit 5: a QuickBooks read of the same job wrote this copy over)
+    var dupe = false;
+    var saved = jfDoneEdit_(po, job, function (cur) {
+      if (!cur.built) return null;
+      var l = Array.isArray(cur.sent) ? cur.sent : [];
+      if (l.some(function (x) { return x.at === at && x.how === how && x.to === to && x.by === who; })) { dupe = true; return null; }
+      cur.sent = l.concat([ent]).slice(-10); return cur; });
+    if (dupe) { var again = jfDoneGet_(po, job); return { sent: (again && again.sent) || list, repeat: true }; }
+    if (saved) done = saved; else kept = false;
   }
   var body = '';
   if (sh) {
@@ -1381,8 +1453,13 @@ function jfSent_(user, p) {
       + (to || (how === 'email' ? 'an address typed on the phone' : 'a number typed on the phone')) + (how === 'email' ? ', with a copy to ' + JF_.OFFICE_COPY : '') + '.';
   var notes = [], tz = Session.getScriptTimeZone() || 'America/Edmonton', lag = Date.now() - atD.getTime();
   if (lag > 120000) notes.push('Sent ' + Utilities.formatDate(atD, tz, 'MMM d \'at\' h:mm a') + '; this copy reached the office ' + Utilities.formatDate(new Date(), tz, 'MMM d \'at\' h:mm a') + ', when the phone had signal.');
-  if (sh && done && done.total != null && shownTotal != null && Math.abs(Number(done.total) - shownTotal) > 0.005)
-    notes.push('QuickBooks read ' + $(done.total) + ' for this invoice when the office last looked: it changed after this phone showed it.');
+  // v162 - when each side read it, never a guess at when it changed (audit 5: a phone with no signal showed its own older copy,
+  // and the note said the invoice "changed after this phone showed it" when it had changed before)
+  if (sh && done && done.total != null && shownTotal != null && Math.abs(Number(done.total) - shownTotal) > 0.005) {
+    var whenD = function (iso) { var d = iso ? new Date(iso) : null; return d && !isNaN(d) ? Utilities.formatDate(d, tz, 'MMM d \'at\' h:mm a') : ''; };
+    notes.push('QuickBooks read ' + $(done.total) + ' for this invoice when the office last looked' + (whenD(done.liveAt) ? ' (' + whenD(done.liveAt) + ')' : '')
+      + '; the phone showed ' + $(shownTotal) + (whenD(sh.checkedAt) ? ', as QuickBooks had it on ' + whenD(sh.checkedAt) : '') + '.');
+  }
   if (!onJob) notes.push('This person has no hours on this job.');
   if (!done || !done.built) notes.push('The office no longer keeps this job\'s on-the-spot record, so this copy is in the Activity Log only.');
   try { log_(user, 'jfSent', job || (done && done.jobSite) || '', po, head + ' ' + body + (notes.length ? '\n(' + notes.join(' ') + ')' : '')); } catch (e) {}
@@ -1399,8 +1476,9 @@ function jfDateRow_(po, job, no, inv, done) {
   try { qbInvoicesPost_({ email: 'system' }, { invoices: [inv], by: 'Date it today' }); } catch (eQ) {}
   try { var sh = null; fdRows_().forEach(function (x) { if (fdFinal_(x) && String(x.inv) === String(no) && (!po || poKeyV_(x.po) === poKeyV_(po)) && x.invDate !== date) { sh = sh || fdTab_(); sh.getRange(x.row, 12).setValue(date); } }); } catch (eFd) {}
   if (done) { try { var tot = jfR2_(inv.TotalAmt);
-    done.txnDate = date; done.liveAt = new Date().toISOString(); if (tot > 0) { done.total = tot; done.balance = inv.Balance == null ? tot : jfR2_(inv.Balance); }
-    PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(done)); } catch (eD) {} }
+    jfDoneEdit_(po, job, function (cur) {   // v162 - on the record as it is now (audit 5)
+      cur.txnDate = date; cur.liveAt = new Date().toISOString(); if (tot > 0) { cur.total = tot; cur.balance = inv.Balance == null ? tot : jfR2_(inv.Balance); }
+      return cur; }); } catch (eD) {} }
 }
 /* v159 - action "jfDateToday" (admins) { po, jobSite, inv } - Paul's rule (Oct 2026): an invoice is dated the day it is
  * actually sent. One built on the spot carries the day it was built, and the office sends it after checking it - so right
