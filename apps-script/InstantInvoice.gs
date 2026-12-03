@@ -73,7 +73,9 @@ var JF_ = {
   // and says what it showed with the office's copy
   // v162 - 195: the app of 2 Dec checks QuickBooks again when the signal comes back, sends only a copy checked lately and keeps
   // no cost on the phone (audit 5)
-  MIN_APP: 195,
+  // v163 - 196: the app of 3 Dec keeps its copy through an office hiccup, times a check on its own clock, and says who sent a
+  // copy that waited on a shared phone (audit 6)
+  MIN_APP: 196,
   OLD_APP: 'This phone is still running an older copy of the app. To update it: close the app completely, open it and wait 10 seconds, close it completely again, then open it once more and tap Job finished.',
   OFFICE_COPY: 'admin@proes.ca',                                     // v159 - an emailed breakdown copies the office here
   DONE_DAYS: 30                                                      // v161 - a built invoice is kept this long (was 7), then swept
@@ -795,6 +797,9 @@ function jfMsg_(r, signer) {
        after].filter(Boolean).join('\n');
   return { sms: sms, subject: 'Invoice #' + inv + ' from ' + co + ' - ' + $(total), email: email, share: share, shareTitle: 'Invoice #' + inv + ' from ' + co };
 }
+/* v163 - "not yours": the one answer that makes a phone forget its copy of the invoice (audit 6: a Google Sheets error, Google's
+ * "server error" and the update notice made it forget too). The office sends the code with the error. */
+function jfNotYours_() { var e = new Error('Only the crew on this job, or Paul, can finish it.'); e.code = 'denied'; return e; }
 function jfMayFinish_(user, po, job) {
   if (user.role === 'admin') return true;
   try { return (jfHoursOnFile_(po, job).entries || []).some(function (e) { return lc_(e.email) === lc_(user.email); }); } catch (e) { return false; }
@@ -811,14 +816,14 @@ function jobFinishList_(user, p) {
   var kept = jfDoneGet_(po, job);
   if (kept && kept.built) {
     var mineK = user.role === 'admin' || (Array.isArray(kept.crew) && kept.crew.indexOf(lc_(user.email)) >= 0) || jfMayFinish_(user, po, job);
-    if (!mineK) throw new Error('Only the crew on this job, or Paul, can finish it.');
-    var outK = { po: po, jobSite: job || kept.jobSite, customer: kept.customer || job || kept.jobSite, on: jfOn_() };
+    if (!mineK) throw jfNotYours_();
+    var outK = { po: po, jobSite: job || kept.jobSite, customer: kept.customer || job || kept.jobSite, on: jfOn_(), now: new Date().toISOString() };   // v163 - the office's time (audit 6)
     if (po && jfPaulOnly_(po)) { outK.paulOnly = true; if (user.role !== 'admin') return outK; }
     var liveK = jfLive_(po, job, kept);
     if (liveK) { outK.done = jfView_(user, liveK); outK.quick = true; return outK; }
   }
-  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
-  var J = jfJob_(po, job), out = { po: po, jobSite: job || J.job, customer: J.contact || J.company || J.job, on: jfOn_() };
+  if (!jfMayFinish_(user, po, job)) throw jfNotYours_();
+  var J = jfJob_(po, job), out = { po: po, jobSite: job || J.job, customer: J.contact || J.company || J.job, on: jfOn_(), now: new Date().toISOString() };   // v163
   // v158 - a job Paul invoices himself (milestones, R26172): never built on the spot - the crew are told only that
   if (po && jfPaulOnly_(po)) { out.paulOnly = true; if (user.role !== 'admin') return out; }
   if (!po) out.noPo = true;
@@ -908,7 +913,7 @@ function jobFinishHold_(user, p) {
   var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
   if (!po && !job) throw new Error('No job given.');
   if (!jfOn_()) return jfCrew_({ po: po, jobSite: job, off: true, reason: 'Invoices on the spot are switched off. Paul builds this one.' });
-  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
+  if (!jfMayFinish_(user, po, job)) throw jfNotYours_();
   var note = String(p.note || '').replace(/\s+/g, ' ').trim().slice(0, 500), J = jfJob_(po, job);
   var res = { po: po, jobSite: job || J.job, customer: J.contact || J.company || job, stopped: true, forPaul: true, held: true,
     crewReason: 'Sent to Paul. He checks the hours and finishes the invoice.',
@@ -932,7 +937,7 @@ function jobFinish_(user, p) {
   // v158 - a job Paul invoices himself (milestones, R26172): never built on the spot, by anyone - he takes the mark off
   // in Job details first
   if (jfPaulOnly_(po)) return jfCrew_({ po: po, jobSite: job, stopped: true, paulOnly: true, reason: 'Paul invoices this job himself, so it is not invoiced on the spot.' });
-  if (!jfMayFinish_(user, po, job)) throw new Error('Only the crew on this job, or Paul, can finish it.');
+  if (!jfMayFinish_(user, po, job)) throw jfNotYours_();
   // v159 - a crew tap whose parts carry no "was" comes from an app older than v191 (doPost turns those away by their appV;
   // this is the second lock): its numbers would bill a receipt on file twice (audit 3)
   if (user.role !== 'admin' && Array.isArray(p.items) && p.items.length && !p.items.some(function (x) { return x && x.was != null && x.was !== ''; }))
@@ -1209,7 +1214,23 @@ function jfDoneGet_(po, job) { try { var v = PropertiesService.getScriptProperti
 function jfDoneSet_(po, job, res) { try {
   var crew = []; try { (jfHoursOnFile_(po, job).entries || []).forEach(function (e) { var m = lc_(e.email); if (m && crew.indexOf(m) < 0) crew.push(m); }); } catch (eH) {}
   var rec = Object.assign(jfCrew_(res), { qbId: String(res.qbId || ''), builtTotal: res.total, crew: crew.slice(0, 20) }); delete rec.unchecked; delete rec.checkedAt;
-  PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(rec)); } catch (e) {} }
+  PropertiesService.getScriptProperties().setProperty('jfDone_' + fdKey_(po, job), JSON.stringify(rec));
+  if (res.qbId && res.inv) jfSpotIdSet_(po, job, res.inv, res.qbId); } catch (e) {} }
+/* v163 - WHICH QUICKBOOKS INVOICE WAS BUILT ON THE SPOT, FOR GOOD (audit 6: after Paul deleted #602, the new initial draft took
+ * #602 again - numbers follow the PO - and the office, telling them apart by number alone, called the at-cost draft "built on the
+ * spot, the final invoice already, the markup on it"). The id is kept in its own small property, never swept (a few bytes a job). */
+function jfSpotIdKey_(po, job, no) { return 'jfSpotId_' + fdKey_(po, job) + '_' + String(no || '').replace(/[^0-9A-Za-z-]/g, '').slice(0, 20); }
+function jfSpotIdSet_(po, job, no, qbId) { try { PropertiesService.getScriptProperties().setProperty(jfSpotIdKey_(po, job, no), String(qbId).replace(/\D/g, '')); } catch (e) {} }
+function jfSpotIdGet_(po, job, no) { try { return String(PropertiesService.getScriptProperties().getProperty(jfSpotIdKey_(po, job, no)) || ''); } catch (e) { return ''; } }
+/* v163 - how an on-the-spot invoice stands now: 'ok', 'voided', 'deleted', 'replaced' (deleted, and ANOTHER invoice now has its
+ * number: that one is the job's, an ordinary draft) or 'unknown'. Without its id (built before v163) by number, as before. */
+function jfSpotState_(no, qbId, fresh) {
+  if (!qbId) return jfInvState_(no, '', fresh);
+  var st = jfInvState_(no, qbId, fresh);
+  if (st !== 'deleted') return st;
+  var byNo = jfInvState_(no, '', fresh);
+  return byNo === 'ok' ? 'replaced' : byNo === 'unknown' ? 'unknown' : 'deleted';
+}
 /* v162 - ONE CHANGE AT A TIME TO A KEPT RECORD (audit 5: a copy of what was sent that came in while the office was reading
  * QuickBooks for the same job was written over, and dropped off Today's list; the Activity Log kept it). Each change reads the
  * record again under the lock and changes only its own fields, so nothing another call wrote in the meantime is lost. A
@@ -1226,7 +1247,11 @@ function jfDoneEdit_(po, job, fn) {
       props.setProperty(key, JSON.stringify(nxt));
       return nxt;
     });
-  } catch (e) { return null; }
+  } catch (e) {
+    // v163 - the lock was busy past its wait: thrown on, so the caller can say "try again" (audit 6). Anything else: as before.
+    if (/lock/i.test(String(e && e.message || e))) throw e;
+    return null;
+  }
 }
 /* v162 - AN INVOICE THAT IS GONE FROM QUICKBOOKS, OR VOIDED (audit 5: Build Initial Draft was refused for invoice #503 "built on
  * the spot, so it is already the final invoice" after Paul had deleted it; Today still called it built). How QuickBooks has an
@@ -1253,8 +1278,7 @@ function jfQbGone_(po, job, qb) {
   if (!no) return '';
   var spot = ''; try { spot = fdSpotInv_(po, job, no); } catch (e) {}
   if (!spot) return '';
-  var kd = null; try { kd = jfDoneGet_(po, job); } catch (e2) {}
-  var st = jfInvState_(no, kd && String(kd.inv) === String(no) ? kd.qbId : '', false);
+  var st = jfSpotState_(no, fdSpotQbId_(po, job, no), false);   // v163 - by its kept id; 'replaced' is the job's new invoice
   return st === 'voided' || st === 'deleted' ? st : '';
 }
 /* v161 - THE KEPT RECORDS ARE SWEPT (audit 4: one per job built on the spot stayed in the office's storage for good once the
@@ -1288,7 +1312,7 @@ function jfLive_(po, job, done) {
     bill: jfBill_(inv) || done.bill || null,   // v159 - the breakdown as QuickBooks has it now (Paul may have changed it in his check)
     liveAt: new Date().toISOString(), txnDate: String(inv.TxnDate || '') };   // v161 - when QuickBooks was read, and the date it gave
   // v162 - only these fields change, on the record as it is NOW (audit 5: a copy filed during the read was written over)
-  var saved = jfDoneEdit_(po, job, function (cur) { return Object.assign(cur, live); });
+  var saved = null; try { saved = jfDoneEdit_(po, job, function (cur) { return Object.assign(cur, live); }); } catch (eL) {}   // v163 - busy: shown, saved next time
   return Object.assign({}, saved || done, live, { checkedAt: live.liveAt });
 }
 function jfWaitGet_(po, job) { try { var v = PropertiesService.getScriptProperties().getProperty(jfKey_(po, job)); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
@@ -1406,6 +1430,14 @@ function jfSent_(user, p) {
   p = p || {};
   var po = String(p.po || '').trim(), job = String(p.jobSite || '').trim();
   if (!po && !job) throw new Error('No job given.');
+  // v163 - A COPY THAT WAITED ON A SHARED PHONE (audit 6: signed out with no signal, it went out on the next person's sign-in and
+  // was filed as theirs). The phone says who sent it; it is filed under them, and the log says whose sign-in brought it in.
+  var by = lc_(String(p.by || '').trim()), filedBy = '';
+  if (by && by !== lc_(user.email) && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(by)) {
+    var rec0 = null; try { rec0 = getEmployeeRecordCached_(by); } catch (eR) {}
+    filedBy = user.name || user.email;
+    user = { email: by, name: (rec0 && rec0.name) || String(p.byName || by).slice(0, 80), role: rec0 && rec0.role === 'admin' ? 'admin' : 'employee' };
+  }
   var onJob = jfMayFinish_(user, po, job), done = jfDoneGet_(po, job), sh = jfShownIn_(p.shown);
   var how = p.how === 'email' ? 'email' : p.how === 'picture' ? 'picture' : 'text', to = String(p.to || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   var copied = String(p.copied || '').replace(/[^0-9+()\-.\s]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40);
@@ -1460,6 +1492,7 @@ function jfSent_(user, p) {
     notes.push('QuickBooks read ' + $(done.total) + ' for this invoice when the office last looked' + (whenD(done.liveAt) ? ' (' + whenD(done.liveAt) + ')' : '')
       + '; the phone showed ' + $(shownTotal) + (whenD(sh.checkedAt) ? ', as QuickBooks had it on ' + whenD(sh.checkedAt) : '') + '.');
   }
+  if (filedBy) notes.push('It waited on a shared phone, and reached the office from ' + filedBy + '\'s sign-in.');   // v163
   if (!onJob) notes.push('This person has no hours on this job.');
   if (!done || !done.built) notes.push('The office no longer keeps this job\'s on-the-spot record, so this copy is in the Activity Log only.');
   try { log_(user, 'jfSent', job || (done && done.jobSite) || '', po, head + ' ' + body + (notes.length ? '\n(' + notes.join(' ') + ')' : '')); } catch (e) {}
