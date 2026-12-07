@@ -552,7 +552,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 196;   // v196 (3 Dec) - audit 6's fixes
+const APP_V = 197;   // v197 (7 Dec) - Schedule a job fills itself in
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -14057,7 +14057,11 @@ async function ecPick(i){
   const day=amDay;
   openAddManual('job', true, day);
   const L={C:'Commercial',R:'Residential',I:'Industrial',M:'Mix'}[String(c.po||'').trim().charAt(0).toUpperCase()]||'';
-  Object.assign(amState, { customer:c.name, company:'', fromPo:c.po, poType:L });   // v127 - the new number keeps their letter
+  // v197 - who they are fills in at once from the job list (their latest job's PO Log row); the
+  // site address and the work stay blank - they belong to this new job.
+  const last=(S.customers||[]).find(o=>o&&o.po===c.po), kd=sjDetails_(last||{name:c.name,po:c.po});
+  Object.assign(amState, { customer:c.name, company:kd.company, phone:kd.phone, email:kd.email,
+                           fromPo:c.po, poType:L });   // v127 - the new number keeps their letter
   addManualRender();                                 // v126 - the name and the banner show at once
   const mine=amState;
   try{
@@ -14204,25 +14208,48 @@ async function bwBook(start, hours, bump){
   return msg;
 }
 /* The job's own contact details come off its PO Log row, so nothing is retyped and nothing
-   disagrees with what is already filed. The form opens straight away and fills in behind. */
+   disagrees with what is already filed.
+   v197 - FILLED IN THE MOMENT IT OPENS (Paul, 7 Dec, on C26215 Tritech: "If we have the information
+   for all of these, then it should automatically fill them in rather than leaving them blank"). The
+   job list now carries each job's PO Log details (office v164, for whoever may book), so the form
+   opens already filled: phone, email, job address, the work and who it is billed to. A box the job's
+   own row leaves blank takes the same customer's details from their latest other job (phone, email
+   and company only - an address or the work belongs to its own job). The office is asked behind it
+   only for what is still blank, and its answer fills those boxes where they stand, so nothing typed
+   meanwhile is wiped. */
+function sjDetails_(c){
+  const d=(c&&c.d)||{}, out={ phone:d.phone||'', email:d.email||'', address:d.address||'',
+    company:d.company||'', scope:(c&&c.project)||d.work||'' };
+  if(!out.phone||!out.email||!out.company){
+    const me=sjNorm(c&&c.name), who=sjNorm(d.contact);
+    (S.customers||[]).filter(o=>o&&o!==c&&o.d&&o.po!==c.po&&
+        ((me&&sjNorm(o.name)===me)||(who&&sjNorm(o.d.contact)===who)))
+      .sort((a,b)=>ecPoNum_(b.po)-ecPoNum_(a.po))
+      .forEach(o=>{ if(!out.phone) out.phone=o.d.phone||''; if(!out.email) out.email=o.d.email||'';
+                    if(!out.company) out.company=o.d.company||''; });
+  }
+  return out;
+}
+const AM_BOX_={phone:'amPhone', email:'amEmail', address:'amAddr', company:'amCo', scope:'amScope'};
 async function sjPick(i){
   const c=sjResults[i]; if(!c) return;
+  const f=sjDetails_(c);
   amState={ kind:'job', emergency:false, po:c.po, customer:c.name, project:c.project||'',
-            phone:'', email:'', address:'', scope:'', company:'', hours:2, notifyCustomer:false, day:amDay };
+            phone:f.phone, email:f.email, address:f.address, scope:f.scope, company:f.company,
+            hours:2, notifyCustomer:false, day:amDay };
   addManualRender();
-  if (!S.online) return;
+  const mine=amState;
+  if (!S.online || Object.keys(AM_BOX_).every(k=>mine[k])) return;
   try{
     const r=await api('poLogFind',{po:c.po},{bg:true});
     const d=(r&&r.data)||{};
     const get=(...names)=>{ for(const n of names){ for(const k of Object.keys(d)){ if(k.toLowerCase()===n) return String(d[k]||'').trim(); } } return ''; };
-    if (!amState || amState.po!==c.po) return;      // they moved on while this was in flight
-    amState.phone   = amState.phone   || get('phone number','phone');
-    amState.email   = amState.email   || get('email address','email');
-    amState.address = amState.address || get('job address','address');
-    amState.company = amState.company || get('company name','company');
-    amState.scope   = amState.scope   || get('project name','description of work');
-    if (!amState.customer) amState.customer = get('contact person','company name');
-    addManualRender();
+    if (amState!==mine || !document.getElementById('amCust')) return;   // they moved on while this was in flight
+    amSave();                                        // keep whatever was typed while the office answered
+    const got={ phone:get('phone number','phone'), email:get('email address','email'), address:get('job address','address'),
+                company:get('company name','company'), scope:get('project name')||get('description of work') };
+    Object.keys(AM_BOX_).forEach(k=>{ if(!mine[k] && got[k]){ mine[k]=got[k];
+      const el=document.getElementById(AM_BOX_[k]); if(el && !String(el.value||'').trim()) el.value=got[k]; } });
   }catch(e){ /* the form still works, it just has less typed in for you */ }
 }
 function amSave(){
