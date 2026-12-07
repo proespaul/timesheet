@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 199;   // v199 (7 Dec) - crew double-booked is flagged
+const APP_V = 200;   // v200 (7 Dec) - a block says who it's with
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -5501,7 +5501,11 @@ function blkTypeOf_(ev){
   const m=/^\s*Block \((.*)\) — not a job\./.exec(first)||/^\s*Block \(([^)]*)\)/.exec(first), lbl=m?m[1]:'';   // v169 - "Training (WHMIS)" keeps its brackets
   const t=BLK_TYPES.find(x=>x[2]===lbl); return t?{key:t[0],label:t[2]}:{key:'other',label:lbl||'Other'}; }
 function blkNote_(ev){ const lines=String(ev&&ev.desc||'').split('\n'); lines.shift();
-  return lines.filter(l=>!/^Added from the timesheet app by /.test(l)).join('\n').trim(); }
+  return lines.filter(l=>!/^Added from the timesheet app by /.test(l)&&!/^(With|Phone|Email): /.test(l)).join('\n').trim(); }
+/* v200 - who a block is with (office v167 keeps them as With / Phone / Email lines on the event) */
+function blkWho_(ev){ const w={name:'',phone:'',email:''};
+  String(ev&&ev.desc||'').split('\n').forEach(l=>{ const m=/^(With|Phone|Email): (.*)$/.exec(l); if(m) w[{With:'name',Phone:'phone',Email:'email'}[m[1]]]=m[2].trim(); });
+  return w; }
 function schDate(s){ const p=String(s).split('-'); return new Date(Number(p[0]),Number(p[1])-1,Number(p[2])); }
 function schAdd(s,n){ const d=schDate(s); d.setDate(d.getDate()+n); return localDateStr(d); }
 function schAnchor(){ return S.schedDay || localDateStr(new Date()); }
@@ -6034,7 +6038,12 @@ async function loadSchedMonth(mArg){
 }
 /* A chip: the time on its own line, the customer under it over two lines at most. The scope
    after the dash is dropped - it is the part that never fits and the part a tap shows anyway. */
-function schedName(ev){ return String(ev.title||'').split(/\s+[—–-]\s+/)[0].trim() || 'Job'; }
+function schedName(ev){
+  // v200 - a block reads "🤝 Meeting with Hudson Papp" (Paul, 7 Dec: "it could say meeting with Hudson instead of
+  // just meeting"); one saved before who it's with existed shows its note after the type instead.
+  if(schIsBlock_(ev)){ const t=String(ev.title||'').trim(), p=t.split(/\s+[—–]\s+/);
+    return (/ with /.test(p[0])||p.length<2) ? (p[0]||'Block') : p[0]+' · '+p.slice(1).join(' — '); }
+  return String(ev.title||'').split(/\s+[—–-]\s+/)[0].trim() || 'Job'; }
 function schedClock(ev){
   if(ev.allDay) return 'All day';
   const d=new Date(ev.start);
@@ -6556,7 +6565,7 @@ function blkFirstFree_(day, minutes){
 }
 function openBlockAdd(day){
   const now=new Date(), t=day||localDateStr(now);
-  blkState={ id:'', key:'meeting', label:'', note:'', day:t, time:blkFirstFree_(t, 60),
+  blkState={ id:'', key:'meeting', label:'', note:'', who:{name:'',phone:'',email:''}, whoQ:'', day:t, time:blkFirstFree_(t, 60),
     minutes:60, emails:S.me&&S.me.email?[lc(S.me.email)]:[], location:'', del:false, fromDay:blkFrom_() };
   blkRender_();
 }
@@ -6567,15 +6576,17 @@ function openBlockEdit(ev){
     return sheet(`<h2>${esc(ev.title)}</h2>
       <p class="small muted" style="margin-top:-4px">${esc(schedDayLabel(localDateStr(s0)))} · ${esc(fmtTime(ev.start))}–${esc(fmtTime(ev.end))}</p>
       <div class="banner" style="background:${SCH_TONE.block.bg};color:${SCH_TONE.block.ink};border:1px solid ${SCH_TONE.block.bd}">🧱 <b>${esc(ty.label)}</b> — not a job</div>
+      ${blkWhoView_(blkWho_(ev))}
       ${blkNote_(ev)?`<p class="small" style="white-space:pre-wrap">${esc(blkNote_(ev))}</p>`:''}
       ${ev.location?`<p class="small">📍 ${esc(ev.location)}</p>`:''}
       <button class="secondary" style="width:100%;margin-top:10px" onclick="closeSheet()">Close</button>`);
   }
-  blkState={ id:String(ev.id), key:ty.key, label:ty.key==='other'?ty.label:'', note:blkNote_(ev), day:localDateStr(s0), time:fmtHM(ev.start),
+  blkState={ id:String(ev.id), key:ty.key, label:ty.key==='other'?ty.label:'', note:blkNote_(ev), who:blkWho_(ev), whoQ:'', day:localDateStr(s0), time:fmtHM(ev.start),
     minutes:Math.max(5,Math.round((new Date(ev.end)-s0)/60000)), emails:(ev.assigned||[]).map(a=>lc(a.email)), location:ev.location||'', del:false, fromDay:blkFrom_() };
   blkRender_();
 }
 function blkGrab_(){ const b=blkState; if(!b||!document.getElementById('blkNote')) return;
+  if(document.getElementById('blkWhoName')) b.who={ name:val('blkWhoName'), phone:val('blkWhoPhone'), email:val('blkWhoEmail') };
   b.note=val('blkNote'); b.day=val('blkDay')||b.day; b.time=val('blkTime')||b.time; b.location=val('blkWhere');
   if(document.getElementById('blkLabel')) b.label=val('blkLabel');
   const hrs=Number(val('blkHrs')); if(hrs>0) b.minutes=Math.round(hrs*60);
@@ -6585,6 +6596,55 @@ function blkCrewHtml_(b){
   return crew.length?crew.map(e=>`<label class="chip" style="cursor:pointer;display:inline-flex;align-items:center;gap:6px">
         <input type="checkbox" class="blk-emp" value="${esc(e.email)}" ${b.emails.indexOf(lc(e.email))>=0?'checked':''} style="width:16px;height:16px;margin:0">${esc(e.name||e.email)}</label>`).join('')
       :`<span class="small muted">${S.online?'<span class="spin"></span> Loading the crew…':'Just you.'}</span>`;
+}
+/* v200 - WHO IT'S WITH (Paul, 7 Dec: "I still want to have a place to say who it is with ... or even an option
+   of picking a customer from previous or new customers so that all the information can be there just by
+   clicking on that customer"). Search the customers already on the PO Log - a tap fills their name, phone,
+   email and the address of their latest job - or type someone new. Everything stays editable. */
+function blkWhoView_(w){
+  if(!w||!(w.name||w.phone||w.email)) return '';
+  return `<div class="card" style="margin:8px 0;padding:10px 12px">👤 <b>${esc(w.name||'—')}</b>
+    ${w.phone?`<div class="small" style="margin-top:4px">📞 <a href="tel:${esc(String(w.phone).replace(/[^\d+]/g,''))}" style="color:var(--accent2)">${esc(w.phone)}</a></div>`:''}
+    ${w.email?`<div class="small" style="margin-top:2px">✉️ <a href="mailto:${esc(w.email)}" style="color:var(--accent2)">${esc(w.email)}</a></div>`:''}</div>`;
+}
+function blkWhoHtml_(b){
+  const w=b.who||{};
+  return `<label>Who's it with? <span class="muted">(optional)</span></label>
+    <input id="blkWhoQ" value="${esc(b.whoQ||'')}" placeholder="🔎 Search past customers — or type a new one below" oninput="blkWhoFind_(this.value)" autocomplete="off">
+    <div id="blkWhoList"></div>
+    <input id="blkWhoName" value="${esc(w.name||'')}" placeholder="Name" style="margin-top:6px">
+    <div class="row">
+      <div class="grow"><input id="blkWhoPhone" type="tel" value="${esc(w.phone||'')}" placeholder="Phone"></div>
+      <div class="grow"><input id="blkWhoEmail" type="email" value="${esc(w.email||'')}" placeholder="Email"></div>
+    </div>`;
+}
+let blkWhoRes_=[];
+function blkWhoFind_(q){
+  const b=blkState, box=document.getElementById('blkWhoList'); if(!b||!box) return;
+  b.whoQ=q; const n=sjNorm(q);
+  if(!(S.customers||[]).length && S.online && !b.custAsked){ b.custAsked=true;
+    loadCustomers().then(()=>{ if(blkState===b) blkWhoFind_(b.whoQ); }).catch(()=>{}); }
+  if(n.length<2){ box.innerHTML=''; blkWhoRes_=[]; return; }
+  // one line per customer, their latest job first
+  const by={};
+  (S.customers||[]).forEach(c=>{ if(!c||!c.name) return; const d=c.d||{};
+    const hay=sjNorm([c.name,d.contact,d.company,d.phone,d.email,d.address,c.po].join(' '));
+    if(hay.indexOf(n)<0) return;
+    const k=sjNorm(c.name); if(!by[k] || ecPoNum_(c.po)>ecPoNum_(by[k].po)) by[k]=c; });
+  blkWhoRes_=Object.values(by).sort((a,b2)=>ecPoNum_(b2.po)-ecPoNum_(a.po)).slice(0,6);
+  box.innerHTML=blkWhoRes_.length?blkWhoRes_.map((c,i)=>{ const d=c.d||{};
+      return `<div class="list-item" style="cursor:pointer;padding:8px 10px" onclick="blkWhoPick_(${i})"><b>${esc(c.name)}</b>
+        <div class="small muted">${esc([d.contact&&d.contact!==c.name?d.contact:'', c.po, d.phone].filter(Boolean).join(' · '))}</div></div>`; }).join('')
+    :`<div class="small muted" style="margin:4px 2px">No past customer matches — type them in below as new.</div>`;
+}
+function blkWhoPick_(i){
+  const c=blkWhoRes_[i], b=blkState; if(!c||!b) return;
+  blkGrab_();
+  const f=sjDetails_(c), d=c.d||{};
+  b.who={ name:(d.contact&&sjNorm(d.contact)!==sjNorm(c.name))?c.name+' ('+d.contact+')':c.name, phone:f.phone, email:f.email };
+  if(!String(b.location||'').trim() && f.address) b.location=f.address;
+  b.whoQ='';
+  blkRender_();
 }
 function blkType_(k){ blkGrab_(); blkState.key=k; blkRender_(); }
 function blkLen_(m){ blkGrab_(); blkState.minutes=m; blkRender_(); }
@@ -6602,6 +6662,7 @@ function blkRender_(){
     <label>What is it?</label>
     <div class="blkty">${BLK_TYPES.map(x=>`<button type="button" class="${x[0]===b.key?'on':''}" onclick="blkType_('${x[0]}')"><span>${x[1]}</span>${esc(x[2])}</button>`).join('')}</div>
     ${b.key==='other'?`<label>Call it</label><input id="blkLabel" maxlength="40" value="${esc(b.label)}" placeholder="e.g. Training, Inspection">`:''}
+    ${blkWhoHtml_(b)}
     <label>Notes <span class="muted">(optional)</span></label>
     <textarea id="blkNote" rows="2" placeholder="${esc(t[3])}">${esc(b.note)}</textarea>
     <div class="row">
@@ -6636,7 +6697,8 @@ function blkSumShow_(){
     (also.length?`<div style="margin-top:6px;color:var(--needs-ink)"><b>⚠️ You're also booked then:</b>${schAlsoHtml_(also)}<div class="small" style="margin-top:4px">It can still go on — both stay on the calendar.</div></div>`:'');
 }
 function blkTitle_(b){ const t=BLK_TYPES.find(x=>x[0]===b.key)||BLK_TYPES[0], lbl=b.key==='other'?(String(b.label||'').trim()||'Other'):t[2];
-  const n=String(b.note||'').trim().split('\n')[0].slice(0,80); return {lbl, title:t[1]+' '+lbl+(n?' — '+n:'')}; }
+  const n=String(b.note||'').trim().split('\n')[0].slice(0,80), wn=String((b.who&&b.who.name)||'').replace(/\s+/g,' ').trim().slice(0,80);
+  return {lbl, title:t[1]+' '+lbl+(wn?' with '+wn:'')+(n?' — '+n:'')}; }
 function schDropEv_(id, gone){
   id=String(id);
   if(gone) schLocalNote_(id,{gone:true}); else delete S._schLocal[id];
@@ -6654,9 +6716,11 @@ async function blkSave_(){
   if(b.key==='other' && !String(b.label||'').trim()) return toast('Give it a name — e.g. Training.');
   const tt=blkTitle_(b), end=new Date(s.getTime()+b.minutes*60000);
   const names=b.emails.map(e=>{ const x=(S.employees||[]).find(y=>lc(y.email)===e); return {email:e, name:(x&&x.name)||(S.me&&lc(S.me.email)===e?S.me.name:e.split('@')[0])}; });
-  const desc=`Block (${tt.lbl}) — not a job.`+(String(b.note||'').trim()?'\n'+String(b.note).trim():'');
+  const w=b.who||{}, wl=[['With',w.name],['Phone',w.phone],['Email',w.email]].filter(x=>String(x[1]||'').trim()).map(x=>x[0]+': '+String(x[1]).replace(/\s+/g,' ').trim());
+  const desc=[`Block (${tt.lbl}) — not a job.`].concat(wl, String(b.note||'').trim()?[String(b.note).trim()]:[]).join('\n');
   const local={ title:tt.title, start:s.toISOString(), end:end.toISOString(), allDay:false, location:b.location||'', desc, assigned:names, confirm:'none', recurring:false };
-  const pl={ type:b.key, label:b.label, note:b.note, start:s.toISOString(), minutes:b.minutes, emails:b.emails, location:b.location||'' };
+  const pl={ type:b.key, label:b.label, note:b.note, start:s.toISOString(), minutes:b.minutes, emails:b.emails, location:b.location||'',
+    who:{ name:String(w.name||'').trim(), phone:String(w.phone||'').trim(), email:String(w.email||'').trim() } };   // v200
   blkDone_();
   if(b.id){   // edit: changed on the calendar at the tap, put back if the office says no
     const prev=Object.assign({}, schFindEv(b.id)||{});
