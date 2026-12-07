@@ -210,6 +210,7 @@
     font-size:.54rem; line-height:1.15; font-weight:600; overflow-wrap:anywhere}
   .cal .ev.un{border-style:dashed !important}
   .cal .ev .bn{float:right; width:12px; height:12px; font-size:.45rem; margin-left:2px}
+  .dbl{display:inline-block; background:#dc2626; color:#fff; border-radius:9px; padding:0 4px; margin-right:3px; font-size:.72em; font-weight:900; line-height:1.35; vertical-align:1px}
   .cal .ev.ghosted{opacity:.35}
   .cal .more{font-size:.52rem; color:var(--muted); text-align:center; line-height:1.2}
   .cal .day.drop{border:2px solid var(--accent2); background:#e4efff}
@@ -552,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 198;   // v198 (7 Dec) - Who's going on Schedule a job
+const APP_V = 199;   // v199 (7 Dec) - crew double-booked is flagged
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -5374,7 +5375,7 @@ function schedView(){
       (offByDay[day]?`<div class="small" style="color:var(--pending);margin:2px 0 4px">🏖 Off: ${offByDay[day].map(esc).join(', ')}</div>`:'')+
       byDay[day].map(ev=>{ const k=reg(ev);
         return `<div class="list-item" style="cursor:pointer" onclick="openSchedDetail('${k}')">
-          <div class="row between"><b>${esc(ev.title)}</b>
+          <div class="row between"><b>${schDblTag_(ev)}${esc(ev.title)}</b>
             <span class="small muted">${ev.allDay?'All day':fmtTime(ev.start)+'–'+fmtTime(ev.end)}</span></div>
           ${ev.location?`<div class="small muted">📍 ${esc(ev.location)}</div>`:''}
           <div class="small" style="margin-top:2px">${ev.assigned.length
@@ -5586,7 +5587,7 @@ function schGrid(days, o){
       const scope=String(ev.title||'').split(/\s+[—–-]\s+/).slice(1).join(' – ');
       return `<div class="blk${((ev.assigned||[]).length||schIsBlock_(ev))?'':' un'}${schIsDragged(ev)?' ghosted':''}" data-ek="${k}" role="button" tabindex="0" aria-label="${esc(schedName(ev))}, ${esc(fmtTime(ev.start))}" style="top:${(s-h0)*hh+1}px;height:${Math.max(hh/2,dur*hh)-3}px;left:calc(${L.lane*w}% + 2px);width:calc(${w}% - 4px);background:${t.bg};border-color:${t.bd};color:${t.ink}"
         onpointerdown="schedGrab(event,'${k}','${d}')" ontouchmove="schTouchClaim(event)" onclick="event.stopPropagation()">
-        <div class="bt"><b>${schLookTag_(ev)}${esc(schedName(ev))}</b>${L.count>1?`<span class="bn" aria-label="job ${L.lane+1} of ${L.count} at this time">${L.lane+1}</span>`:''}</div>
+        <div class="bt"><b>${schDblTag_(ev)}${schLookTag_(ev)}${esc(schedName(ev))}</b>${L.count>1?`<span class="bn" aria-label="job ${L.lane+1} of ${L.count} at this time">${L.lane+1}</span>`:''}</div>
         <div class="bs">${esc(fmtTime(ev.start))} – ${esc(fmtTime(ev.end))}</div>
         ${o.wide&&scope?`<div class="bs">${esc(scope)}</div>`:''}
         ${(ev.assigned||[]).length?`<div class="bc">${o.wide?`<span class="bs">${ev.assigned.map(a=>esc(a.name)).join(', ')}</span>`:schCrew(ev)}</div>`:''}
@@ -5738,6 +5739,42 @@ function schUndoNow(){ const f=S._undoFn; S._undoFn=null; clearTimeout(toastT); 
    Nothing is refused for its time and nothing already booked is moved: the office answers with a
    flag (slotNote) - a time that has passed, a slot that already has a booking - and it is shown here. */
 function bookFlag(r, delay){ const n=r&&r.slotNote; if(n) setTimeout(()=>toast(n, 9000), delay==null?3400:delay); }
+/* v199 - CREW DOUBLE-BOOKED (Paul, 7 Dec: "Flag me if the crew is double booked"). Who of these crew is
+   already on another booking that overlaps this window - from the day the picker just read (extra:
+   the office's schedDay answer, freshest) and the calendar already on the phone. Back to back (one
+   ends 11:00, the next starts 11:00) is not a clash. A flag only: nothing is refused or moved (v155). */
+function crewClashes_(emails, startIso, endIso, excludeId, extra){
+  const want=(emails||[]).map(e=>String(e||'').toLowerCase()).filter(e=>/@/.test(e));
+  if(!want.length||!startIso||!endIso) return [];
+  const s=new Date(startIso).getTime(), e=new Date(endIso).getTime();
+  if(isNaN(s)||isNaN(e)||e<=s) return [];
+  const names={}; (S.employees||[]).forEach(x=>{ if(x&&x.email) names[String(x.email).toLowerCase()]=x.name; });
+  const seen={}, out=[];
+  const look=x=>{
+    if(!x||x.allDay||!x.start||!x.end) return;
+    const id=String(x.id||x.eventId||''); if(!id||id===String(excludeId||'')) return;
+    if(!(new Date(x.start).getTime()<e && new Date(x.end).getTime()>s)) return;
+    const on=(x.assigned||[]).map(a=>String(typeof a==='string'?a:(a&&a.email)||'').toLowerCase());
+    (x.assigned||[]).forEach(a=>{ if(a&&typeof a==='object'&&a.email&&a.name) names[String(a.email).toLowerCase()]=names[String(a.email).toLowerCase()]||a.name; });
+    want.forEach(w=>{ if(on.indexOf(w)<0||seen[id+'|'+w]) return; seen[id+'|'+w]=1;
+      out.push({ email:w, name:names[w]||w.split('@')[0], title:String(x.title||'another booking'), start:x.start, end:x.end, id }); });
+  };
+  const fromExtra={}; (extra||[]).forEach(x=>{ fromExtra[String(x.id||x.eventId||'')]=1; look(x); });
+  Object.values(S.schedMonths||{}).forEach(m=>((m&&m.events)||[]).forEach(x=>{ if(!fromExtra[String(x.id||'')]) look(x); }));
+  return out;
+}
+function crewClashLine_(h){ return `${h.name} is also on ${String(h.title).split(/\s+[—–]\s+/)[0]} from ${fmtTime(h.start)} to ${fmtTime(h.end)}`; }
+function crewClashHtml_(hits){
+  if(!hits.length) return '';
+  return `<div class="banner" style="margin-top:8px;text-align:left;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5">
+    <b>⚠️ Crew double-booked</b>
+    ${hits.map(h=>`<div class="small" style="margin-top:4px">• <b>${esc(h.name)}</b> is also on <b>${esc(String(h.title).split(/\s+[—–]\s+/)[0])}</b> from ${esc(fmtTime(h.start))} to ${esc(fmtTime(h.end))}</div>`).join('')}
+    <div class="small" style="margin-top:6px">It still books — change who's going if they can't be in two places.</div></div>`;
+}
+/* the calendar's own bookings: the crew on this one, on another booking at the same time */
+function schDblHits_(ev){ if(!ev||ev.allDay||schIsBlock_(ev)||!(ev.assigned||[]).length) return [];
+  return crewClashes_(ev.assigned.map(a=>a.email), ev.start, ev.end, ev.id); }
+function schDblTag_(ev){ return schDblHits_(ev).length?'<span class="dbl" title="Crew double-booked" aria-label="crew double-booked">⚠</span>':''; }
 /* The other bookings a window lands on, from the calendar already on the phone (drag, add a day). */
 function schOverlaps(id, startIso, endIso){
   const s=new Date(startIso).getTime(), e=new Date(endIso).getTime(), out=[];
@@ -5751,6 +5788,10 @@ function schFlagText(id, startIso, endIso){
   const f=[], past=new Date(startIso).getTime()<Date.now()-60000, ov=schOverlaps(id,startIso,endIso);
   if(past) f.push('⚠ that time has already passed');
   if(ov.length) f.push('⚠ double-booked with '+ov.map(x=>schedName(x)).join(', '));
+  // v199 - and the crew on it, already on one of those
+  let me=null; Object.values(S.schedMonths||{}).forEach(m=>((m&&m.events)||[]).forEach(x=>{ if(!me&&String(x.id)===String(id)) me=x; }));
+  const ch=me?crewClashes_((me.assigned||[]).map(a=>a.email), startIso, endIso, id):[];
+  if(ch.length) f.push('⚠ crew double-booked: '+ch.map(crewClashLine_).join('; '));
   return f.length?' · '+f.join(' · '):'';
 }
 function schWhen(iso){ const d=new Date(iso); return d.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})+' '+fmtTime(iso); }
@@ -6004,7 +6045,7 @@ function schedClock(ev){
 function schedMini(ev){ const t=schedClock(ev); return ev.allDay?schedName(ev):(t?t+' ':'')+schedName(ev); }
 function schedChip(ev){
   const t=schedClock(ev);
-  return `${t&&!ev.allDay?`<span class="t">${esc(t)}</span>`:''}<span class="n">${schLookTag_(ev)}${esc(schedName(ev))}</span>`;
+  return `${t&&!ev.allDay?`<span class="t">${esc(t)}</span>`:''}<span class="n">${schDblTag_(ev)}${schLookTag_(ev)}${esc(schedName(ev))}</span>`;
 }
 /* ---- DRAGGING A JOB ONTO ANOTHER DAY (v95) ------------------------------------------------
  * Paul, 3 Nov: "I would like to be able to click on it and drag it to another date to make it
@@ -6417,10 +6458,10 @@ function dsTimeline_(day, evs, data, canAdd){
       :(data.canAssign&&!schIsBlock_(ev)?'<span style="color:#b45309;font-weight:700">⚠ nobody assigned</span>':'');
     out+=`<div class="tb${un?' un':''}${small?' sm':''}" style="top:${y(schHours(ev))+2}px;height:${hgt}px;left:calc(${RAIL+4}px + ${w} * ${L.lane});width:calc(${w} - 4px);background:${tn.bg};color:${tn.ink};border-color:${tn.bd}" data-ek="${k}"
       onpointerdown="schedGrab(event,'${k}','${day}')" ontouchmove="schTouchClaim(event)" onclick="event.stopPropagation()">
-      ${small?`<span class="tt">${esc(schedClock(ev))}</span><span class="tn">${schLookTag_(ev)}${esc(nm)}</span>`
+      ${small?`<span class="tt">${esc(schedClock(ev))}</span><span class="tn">${schDblTag_(ev)}${schLookTag_(ev)}${esc(nm)}</span>`
       :`<div class="tt">${narrow?`<span>${esc(schedClock(ev))} – ${esc(schedClock({start:ev.end}))}</span>`:`<span>${esc(fmtTime(ev.start))} – ${esc(fmtTime(ev.end))}</span><span>${esc(dsHrs_(dur))}</span>`}</div>
         ${schEstLabel_(ev)&&!narrow?`<div class="tt" style="opacity:1">${esc(schEstLabel_(ev))}</div>`:''}
-        <div class="tn">${narrow?schLookTag_(ev):''}${esc(nm)}${po&&!narrow?`<span class="tp">${esc(po)}</span>`:''}</div>
+        <div class="tn">${schDblTag_(ev)}${narrow?schLookTag_(ev):''}${esc(nm)}${po&&!narrow?`<span class="tp">${esc(po)}</span>`:''}</div>
         ${narrow&&po?`<div class="ts" style="-webkit-line-clamp:1;font-weight:600">${esc(po)}</div>`:''}
         ${scope&&hgt>=(narrow?100:80)?`<div class="ts" style="-webkit-line-clamp:${narrow?1:2}">${esc(scope)}</div>`:''}
         ${ev.location&&hgt>=(narrow?150:110)?`<div class="ts" style="-webkit-line-clamp:1">📍 ${esc(ev.location)}</div>`:''}
@@ -6870,9 +6911,10 @@ async function openSchedDetail(k){
   const crewHtml=`<h3 style="margin:12px 0 4px">${d.canAssign?'Assign the crew':'Who\'s on this job'}</h3>
     ${d.canAssign
       ? `${(S.employees||[]).filter(e=>e.active&&e.role!=='bookkeeper').map(e=>`<div class="perm">
-           <input type="checkbox" class="sa-emp" value="${esc(e.email)}" id="sa_${esc(e.email)}" ${asg.has(e.email)?'checked':''}>
+           <input type="checkbox" class="sa-emp" value="${esc(e.email)}" id="sa_${esc(e.email)}" ${asg.has(e.email)?'checked':''} onchange="saCrewNote('${k}')">
            <label for="sa_${esc(e.email)}" style="margin:0">${esc(e.name)}</label></div>`).join('')
            || '<p class="muted small">No active employees to assign.</p>'}
+         <div id="saDbl">${ev.allDay?'':crewClashHtml_(schDblHits_(ev))}</div>
          <button style="width:100%;margin-top:10px" onclick="schedSave('${k}',this)">Save assignments</button>`
       : (ev.assigned.length
           ? ev.assigned.map(a=>`<div class="list-item"><b>${esc(a.name)}</b></div>`).join('')
@@ -7456,6 +7498,11 @@ async function visitCancelGo(key,btn){
       (notifyCustomer && r && r.note && /emailed at/i.test(r.note)) ? r.note : '');
   }catch(e){ toast(e.message,8000); btn.disabled=false; btn.textContent='Call it off'; }
 }
+function saCrewNote(k){
+  const ev=dereg(k), box=document.getElementById('saDbl'); if(!ev||!box||ev.allDay) return;
+  const emails=[...document.querySelectorAll('.sa-emp:checked')].map(c=>c.value);
+  box.innerHTML=crewClashHtml_(crewClashes_(emails, ev.start, ev.end, ev.id));
+}
 async function schedSave(k,btn){
   const ev=dereg(k); if(!ev) return;
   if(!S.online) return toast('You need signal to save assignments.');
@@ -7464,7 +7511,9 @@ async function schedSave(k,btn){
   const names={}; (S.employees||[]).forEach(e=>names[String(e.email).toLowerCase()]=e.name);
   const assigned=emails.map(e=>({email:e, name:names[String(e).toLowerCase()]||String(e).split('@')[0]}));
   schApply(ev.id,{assigned}); ev.assigned=assigned;
-  closeSheet(); render(); toast('Saved');
+  closeSheet(); render();
+  const dbl=ev.allDay?[]:crewClashes_(emails, ev.start, ev.end, ev.id);   // v199
+  toast(dbl.length?'Saved · ⚠ crew double-booked: '+dbl.map(crewClashLine_).join('; '):'Saved', dbl.length?9000:2500);
   const when=`${schedDayLabel(localDateStr(new Date(ev.start)))} · ${ev.allDay?'All day':fmtTime(ev.start)+'–'+fmtTime(ev.end)}`;
   officeDo_('scheduleAssign',{eventId:ev.id, emails, title:ev.title, when, location:ev.location,
       appUrl: location.origin+location.pathname}, ()=>schedRefreshAll(),
@@ -13718,7 +13767,8 @@ function dayPickOpen(o){
             hours:Math.max(0.25,Number(o.hours)||1),
             title:o.title||'Pick a time', sub:o.sub||'', back:o.back||'', onConfirm:o.onConfirm||o.onPick, onPick:o.onPick||null,
             mdata:null, mloading:true, merr:'',
-            data:null, err:'', loading:false, time:'', bump:false };
+            data:null, err:'', loading:false, time:'', bump:false,
+            crew:(o.crew||[]).slice() };   // v199 - who's going, to flag crew double-booked
   // v115 - opened from a day on the calendar: go straight to that day and skip the month fetch
   // (it loads only if they tap back to the whole month).
   if(o.startDay){ dpState.view='day'; dpState.mloading=false; dpState.loading=true; dayPickRender(); dayPickLoad(); return; }
@@ -13846,12 +13896,14 @@ function dpVerdictHtml(jobs,other){
   const st=new Date(d.date+'T'+d.time), past=!isNaN(st)&&st.getTime()<Date.now()-60000;
   const pastHtml=past?`<div class="small" style="margin-top:8px;color:var(--pending)">⚠️ ${esc(fmtDay(st.toISOString()))} ${esc(fmtTime(st.toISOString()))} has already passed — it will still be booked.</div>`:'';
   const all=jobs.concat(other);
-  if(all.length) return pastHtml+`<div class="banner" style="margin-top:8px;text-align:left;background:var(--needs-bg);color:var(--needs-ink)">
+  const s0=new Date(d.date+'T'+d.time), e0=new Date(s0.getTime()+(Number(d.hours)||1)*3600000);
+  const dbl=isNaN(s0)?'':crewClashHtml_(crewClashes_(d.crew, s0.toISOString(), e0.toISOString(), '', (d.data&&d.data.events)||[]));   // v199
+  if(all.length) return dbl+pastHtml+`<div class="banner" style="margin-top:8px;text-align:left;background:var(--needs-bg);color:var(--needs-ink)">
     <b>⚠️ You're also booked then:</b>
     ${all.map(x=>`<div class="small" style="margin-top:4px">• ${/^\s*Block \(/.test(String(x.detail||''))?'':'with '}<b>${esc(String(x.title||'another booking').split(/\s+[—–]\s+/)[0])}</b> from ${esc(fmtTime(x.start))} to ${esc(fmtTime(x.end))}</div>`).join('')}
     <div class="small" style="margin-top:6px">Both stay on the calendar — nothing is moved. ${jobs.length?'Fine when you have the crew for both.':''}</div>
   </div>`;
-  return pastHtml+(past?'':'<div class="small" style="margin-top:8px;color:var(--good)">✓ That slot is free.</div>');
+  return dbl+pastHtml+(past?'':'<div class="small" style="margin-top:8px;color:var(--good)">✓ That slot is free.</div>');
 }
 function dpVerdict(){
   const d=dpState; if(!d) return;
@@ -14161,7 +14213,7 @@ function bwPickTime(){
   dayPickOpen({
     title:'When is the job? — '+b.f.customer,
     sub:[b.f.scope,b.f.address].filter(Boolean).join(' · '),
-    hours:b.f.hours, date:b.day||todayStr(), startDay:!!b.day, back:'bwRender()',
+    hours:b.f.hours, date:b.day||todayStr(), startDay:!!b.day, back:'bwRender()', crew:b.assign||[],
     onConfirm:(start,hours,bump)=>bwBook(start,hours,bump)
   });
 }
@@ -14343,6 +14395,7 @@ function amPickTime(){
     title:(a.estMode==='visit'?'When is the visit? — ':a.kind==='call'?'When is the call? — ':'When is the job? — ')+a.customer,
     sub:[a.scope,a.address].filter(Boolean).join(' · '),
     hours:a.hours, date:a.day||todayStr(), startDay:!!a.day, back:'addManualRender()',
+    crew:a.kind==='job'?(a.assign||[]):[],
     onConfirm:async(start,hours,bump)=>{
       const r=await api('requestAddManual',{ kind:a.kind, po:a.po||'', customer:a.customer, phone:a.phone,
         email:a.email, address:a.address, scope:a.scope, company:a.company, hours:hours,
@@ -14422,15 +14475,16 @@ function openReqScheduleForm(i, src, pickStart, pickHours, pickBump){
       <input type="hidden" id="rqCallMin" value="${cm0}">
     </div>
     <label>How long is the job? (hours — the AI guessed ${q.hours} with ${(q.crew||1)>1?((q.crew||1)+' people'):'you on your own'})</label>
-    <input id="rqHours" type="number" step="0.25" min="0.25" value="${(isAppt&&pickHours)||q.hours||1}" oninput="reqSlotsSoon()">
+    <input id="rqHours" type="number" step="0.25" min="0.25" value="${(isAppt&&pickHours)||q.hours||1}" oninput="reqSlotsSoon();rqCrewNote()">
     <label>Open times <span class="muted">(tap one — or set your own below)</span></label>
     <div id="rqOpen" class="row" style="flex-wrap:wrap;gap:6px"><span class="small muted">Reading the calendar…</span></div>
     <p class="small" id="rqSlotNote" style="margin:6px 0 0"></p>
     ${pickBump?`<div class="banner ot" id="rqBumpNote" style="text-align:left">This takes a slot that already has a job in it. That job goes back to Requests to be given a new time.</div>`:''}
-    <div class="row"><div class="grow"><label>Date</label><input id="rqDate" type="date" value="${d}" onchange="reqSlotsLoad(true)"></div>
-      <div class="grow"><label>Start</label><input id="rqTime" type="time" value="${t}" onchange="reqSlotsLoad(true)"></div></div>
+    <div class="row"><div class="grow"><label>Date</label><input id="rqDate" type="date" value="${d}" onchange="reqSlotsLoad(true);rqCrewNote()"></div>
+      <div class="grow"><label>Start</label><input id="rqTime" type="time" value="${t}" onchange="reqSlotsLoad(true);rqCrewNote()"></div></div>
     <label>Who's going?</label>
-    <div>${crew.map(e=>`<div class="perm"><input type="checkbox" id="rq_${esc(e.email)}"><label for="rq_${esc(e.email)}" style="margin:0">${esc(e.name||e.email)}</label></div>`).join('')||'<p class="small muted">No active crew.</p>'}</div>
+    <div>${crew.map(e=>`<div class="perm"><input type="checkbox" id="rq_${esc(e.email)}" ${(q.assigned||[]).map(x=>String(x).toLowerCase()).indexOf(String(e.email).toLowerCase())>=0?'checked':''} onchange="rqCrewNote()"><label for="rq_${esc(e.email)}" style="margin:0">${esc(e.name||e.email)}</label></div>`).join('')||'<p class="small muted">No active crew.</p>'}</div>
+    <div id="rqDbl"></div>
     <div class="perm"><input type="checkbox" id="rqNotify"><label for="rqNotify" style="margin:0">Email the crew their assignment</label></div>
     <div class="perm" id="rqCustRow" style="${isAppt?'':'display:none'}"><input type="checkbox" id="rqNotifyCust"><label for="rqNotifyCust" style="margin:0">Email the customer to confirm the time${q.email?'':' (no email on file)'}</label></div>
     <div class="row" style="margin-top:14px">
@@ -14438,6 +14492,7 @@ function openReqScheduleForm(i, src, pickStart, pickHours, pickBump){
       <button class="grow" id="rqGo" onclick="reqSchedule(${i},this)">📅 Put it on the calendar</button>
     </div>`);
   reqSlotsLoad(!pickStart);   // v125 - a time picked on the calendar is not moved, only checked
+  rqCrewNote();
 }
 /* v52 — OPEN TIMES. Reads Paul's calendar for real gaps that fit what is being booked: an
    estimate call of the chosen length (15 min – 2 h, no travel padding, never split by lunch) or
@@ -14445,6 +14500,15 @@ function openReqScheduleForm(i, src, pickStart, pickHours, pickBump){
    longer, or the suggested slot is taken — it moves to the next open time and says so, before
    anything is sent. The server checks again when you book. */
 let rqSlotsTimer=null, rqSlotsSeq=0;
+function rqCrewNote(){   // v199 - crew double-booked, under Who's going
+  const box=document.getElementById('rqDbl'); if(!box) return;
+  const date=val('rqDate'), time=val('rqTime'), s=new Date(date+'T'+time);
+  if(!date||!time||isNaN(s)){ box.innerHTML=''; return; }
+  const appt=(val('rqType')||'APPOINTMENT').toUpperCase()==='APPOINTMENT';
+  const hrs=appt?(Number(val('rqHours'))||1):((Number(val('rqCallMin'))||30)/60);
+  const emails=(S.employees||[]).filter(e=>e.active&&(document.getElementById('rq_'+e.email)||{}).checked).map(e=>e.email);
+  box.innerHTML=crewClashHtml_(crewClashes_(emails, s.toISOString(), new Date(s.getTime()+hrs*3600000).toISOString(), ''));
+}
 function reqSetCall(m){
   const seg=document.getElementById('rqCallSeg'); if(seg) seg.querySelectorAll('button').forEach(b=>b.classList.toggle('on',Number(b.dataset.m)===m));
   const h=document.getElementById('rqCallMin'); if(h) h.value=m;
