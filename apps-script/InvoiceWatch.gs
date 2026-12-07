@@ -298,7 +298,7 @@ function iwTreat_(inv, o) {
   if (body.TxnDate) out.did.push('dated ' + iwShort_(back.TxnDate || body.TxnDate) + ', due ' + iwShort_(back.DueDate || body.DueDate));
   if (body.Line) out.did.push('lines dated ' + iwShort_(body.Line[0].SalesItemLineDetail.ServiceDate) + ', the day the work was done');
   if (body.CustomerMemo && !iwCmSplit_(iwCm_(back)).ours.length) out.did.push('our job line taken out of the customer message');
-  if (body.PrivateNote) out.did.push(hand ? 'INITIAL DRAFT taken out of its memo (the parts already carry the markup)' : notes.length ? 'statement memo cleaned (the notes are kept on the job)' : 'job line put in its memo');
+  if (body.PrivateNote) out.did.push(hand ? 'INITIAL DRAFT taken out of its memo (the parts already carry the markup)' + (notes.length ? ', its notes kept on the job' : '') : notes.length ? 'statement memo cleaned (the notes are kept on the job)' : 'job line put in its memo');
   if (Math.abs(jfR2_(back.TotalAmt) - total) > 0.005) out.issue = (out.issue ? out.issue + '; ' : '') + 'its total moved from ' + iwMoney_(total) + ' to ' + iwMoney_(back.TotalAmt) + ' - check it in QuickBooks';
   if (body.CustomerMemo && iwCmSplit_(iwCm_(back)).ours.length) out.issue = (out.issue ? out.issue + '; ' : '') + 'QuickBooks kept the job line in the customer message';
   out.dated = !!body.TxnDate || (dateIt && String(back.TxnDate || '') === today);
