@@ -552,7 +552,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 197;   // v197 (7 Dec) - Schedule a job fills itself in
+const APP_V = 198;   // v198 (7 Dec) - Who's going on Schedule a job
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -14097,7 +14097,7 @@ function sjPickWaiting(i){
     f:{ customer:String(x.customer||'').trim(), company:String(x.company||'').trim(), phone:String(x.phone||'').trim(),
         email:String(x.email||'').trim(), address:String(x.address||'').trim(), scope:String(x.scope||'').trim(),
         jobName:keepPo?'':jn, hours:Number(x.bookedHours||x.hours)||2 },
-    assign:[], notify:false, notifyCustomer:false };
+    assign:(Array.isArray(x.assigned)?x.assigned:[]).map(e=>String(e).toLowerCase()), notify:false, notifyCustomer:false };   // v198 - the crew saved with it
   bwRender();
   if(!(S.employees||[]).length && S.online)
     apiBg('listEmployees').then(r=>{ S.employees=(r&&r.employees)||[]; if(bwState&&document.getElementById('bwCustomer')){ bwSave(); bwRender(); } }).catch(()=>{});
@@ -14259,10 +14259,34 @@ function amSave(){
   a.hours=Math.max(0.25,Math.min(12,Number(val('amHours'))||a.hours));
   const em=document.getElementById('amEmg'); if(em) a.emergency=em.checked;
   const nc=document.getElementById('amNotify'); if(nc) a.notifyCustomer=nc.checked;
+  if(a.kind==='job' && (S.employees||[]).length){   // v198 - who's going
+    a.assign=(S.employees||[]).filter(e=>e.active&&(document.getElementById('amc_'+e.email)||{}).checked).map(e=>e.email);
+    const nw=document.getElementById('amNotifyCrew'); if(nw) a.notifyCrew=nw.checked;
+  }
+}
+/* v198 - WHO'S GOING (Paul, 7 Dec: "we should also have the ability to assign crews when we add a job
+ * to a day"). Schedule a job ticks the crew the same way booking a waiting customer does: the job goes
+ * on their calendar when it is booked, and "Email the crew their assignment" tells them. Saved with no
+ * time yet, the crew picked stay with the job and are ticked again when it is booked from Requests. */
+function amCrewHtml_(a){
+  const crew=(S.employees||[]).filter(e=>e.active), on=a.assign||[];
+  return `<label>Who's going?</label>
+    <div>${crew.map(e=>`<div class="perm"><input type="checkbox" id="amc_${esc(e.email)}" ${on.indexOf(e.email)>=0?'checked':''}><label for="amc_${esc(e.email)}" style="margin:0">${esc(e.name||e.email)}</label></div>`).join('')
+      ||`<p class="small muted">${S.online?'Loading the crew…':'No crew list on this phone.'}</p>`}</div>
+    ${crew.length?`<div class="perm"><input type="checkbox" id="amNotifyCrew" ${a.notifyCrew?'checked':''}><label for="amNotifyCrew" style="margin:0">Email the crew their assignment</label></div>`:''}`;
+}
+function amCrewLoad_(){
+  if((S.employees||[]).length || !S.online) return;
+  const mine=amState;
+  if(mine && mine.crewAsked) return;                // once per form: an empty crew list is an answer too
+  if(mine) mine.crewAsked=true;
+  apiBg('listEmployees').then(r=>{ S.employees=(r&&r.employees)||[];
+    if(amState===mine && document.getElementById('amCust')){ amSave(); addManualRender(); } }).catch(()=>{});
 }
 function addManualRender(){
   const a=amState; if(!a) return;
   const isCall=a.kind==='call', em=isCall?a.estMode:'';
+  if(!isCall) setTimeout(amCrewLoad_,0);
   const callMin=Math.round((Number(a.hours)||0.5)*60);
   sheet(`<h2>${em==='lead'?'➕ Add a customer for a price':em==='visit'?'📅 Book a visit to look':isCall?'📞 Schedule a phone call':'⚡ Schedule a job'}</h2>
     ${a.day?`<div class="banner sync">📅 For <b>${esc(amDayLabel(a.day))}</b></div>`:''}
@@ -14294,6 +14318,7 @@ function addManualRender(){
       <div class="grow"><label>Billed to (company)</label><input id="amCo" value="${esc(a.company)}"></div>
       <div class="grow"><label>How long? (hours)</label><input id="amHours" type="number" step="0.25" min="0.25" value="${a.hours}"></div>
     </div>`}
+    ${isCall?'':amCrewHtml_(a)}
     ${isCall?'':`<label class="row" style="gap:10px;align-items:center;margin-top:10px;cursor:pointer">
       <input type="checkbox" id="amEmg" ${a.emergency?'checked':''} style="width:20px;height:20px;flex:none;margin:0">
       <span class="small"><b>Emergency</b> — may go after hours, today, or on top of a job already there</span></label>
@@ -14323,7 +14348,9 @@ function amPickTime(){
         email:a.email, address:a.address, scope:a.scope, company:a.company, hours:hours,
         start:start, bump:false, emergency:!!a.emergency, allowPast:true,
         byPhone:a.kind==='call'&&!a.estMode,   // v169 - "Schedule a phone call" is a call, not a visit to look
-        notifyCustomer:a.notifyCustomer!==false, poType:a.poType||'', fromPo:a.fromPo||'' },{timeout:120000});
+        notifyCustomer:a.notifyCustomer!==false, poType:a.poType||'', fromPo:a.fromPo||'',
+        assign:a.kind==='job'?(a.assign||[]):[], notify:a.kind==='job'&&!!a.notifyCrew,
+        crew:a.kind==='job'?Math.max(1,(a.assign||[]).length):1 },{timeout:120000});
       amState=null; bookFlag(r);
       if(a.kind==='call') loadEstimates();          // v115 - the visit shows under Visit booked
       const back=(r&&r.bumped&&r.bumped.length)||0;
@@ -14340,7 +14367,8 @@ async function amLater(btn){
   btn.disabled=true; btn.textContent='Saving…';
   try{
     await api('requestAddManual',{ kind:a.kind, po:a.po||'', customer:a.customer, phone:a.phone, email:a.email,
-      address:a.address, scope:a.scope, company:a.company, hours:a.hours, emergency:!!a.emergency, poType:a.poType||'', fromPo:a.fromPo||'' });
+      address:a.address, scope:a.scope, company:a.company, hours:a.hours, emergency:!!a.emergency, poType:a.poType||'', fromPo:a.fromPo||'',
+      assign:a.kind==='job'?(a.assign||[]):[], crew:a.kind==='job'?Math.max(1,(a.assign||[]).length):1 });
     amState=null; closeSheet();
     if(a.kind==='call'){ toast(a.customer+' added — Estimates tab, under New — waiting for a price.',7000); loadEstimates(); }
     else { toast('Job saved — it is waiting at the top of Requests.',7000); loadRequests(); }
