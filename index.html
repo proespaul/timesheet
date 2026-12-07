@@ -553,7 +553,8 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 200;   // v200 (7 Dec) - a block says who it's with
+const APP_V = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
+                     // v200 (7 Dec) - a block says who it's with
 
 /* ============================================================================
  * ENCOURAGEMENTS — a full year (312) of Mon–Sat clock-out messages.
@@ -3126,10 +3127,10 @@ function todayRows(){
   items.filter(i=>i.kind==='bill').forEach(i=>{ const k=reg(i);
     const mj=moneyJob_(i.po);      // v112 - what it comes to at your rates
     rows.push({c:'b', k:'Ready to bill?', t:`${i.po} ${i.name}`,
-      s:`${(Number(i.hours)+Number(i.pending||0)).toFixed(1)} h${mj&&mj.worth?' · ~'+fm$(mj.worth)+' at your rates':''} · last on site ${tdShort(i.last)} · ${i.calOk?'nothing booked':'calendar not checked'}`, on:`openTodayBill('${k}')`}); });
+      s:`${i.ask?'❓ Claude asked you something — answer it on the job · ':''}${(Number(i.hours)+Number(i.pending||0)).toFixed(1)} h${mj&&mj.worth?' · ~'+fm$(mj.worth)+' at your rates':''} · last on site ${tdShort(i.last)} · ${i.calOk?'nothing booked':'calendar not checked'}`, on:`openTodayBill('${k}')`}); });   // v201 - ask
   items.filter(i=>i.kind==='draft').forEach(i=>{ const k=reg(i);
     const sp=fdSpot_(i.final);   // v184 - built on the spot by the crew
-    rows.push({c:'b', k:'Finish the invoice', t:`${i.po} ${i.name}`, s:sp&&i.final.gone?`🏁 #${i.final.inv||i.qb} built on the spot was ${i.final.gone} in QuickBooks · build a new one`   // v195 (audit 5)
+    rows.push({c:'b', k:'Finish the invoice', t:`${i.po} ${i.name}`, s:i.ask?`❓ Claude asked you something — answer it on the job · invoice #${i.qb}`:sp&&i.final.gone?`🏁 #${i.final.inv||i.qb} built on the spot was ${i.final.gone} in QuickBooks · build a new one`   // v195 (audit 5)
       :sp?`🏁 #${i.final.inv||i.qb} built on the spot${sp[0].replace(/^Built on the spot/,'')}${sp.length>1?' · ⚠ '+(sp.length-1)+' to check':''} · send it from QuickBooks`:i.final?`Final draft #${i.final.inv||i.qb} is built · send it from QuickBooks`:`Invoice #${i.qb} is in QuickBooks · the job is still In progress`, on:`openTodayDraft('${k}')`}); });
   items.filter(i=>i.kind==='book').forEach(i=>{ const k=reg(i);
     rows.push({c:'g', k:'Not booked', t:`${i.po} ${i.name}`, s:i.start?`Start date ${tdShort(i.start)} · no hours yet`:'In progress with no start date and no hours', on:`openTodayBook('${k}')`}); });
@@ -4589,6 +4590,51 @@ function fdWords(st){
   return null;
 }
 function fdBtn(key){ return document.querySelector('button[data-fd="'+key+'"]'); }
+/* v201 - READY TO SEND? (audit 7, fix 4; Paul, 7 Dec: "make sure they never happen again. for any future invoices"). The
+   office reads each invoice in QuickBooks whenever it changes and checks it: the markup on once, labour against the hours on
+   file, the date, the customer message, the memo, the day of work on the lines. Shown under the job's invoice button, with
+   Date it today when the date is not today, and the notes the office took out of the memo (kept here, office only). Paul
+   sends from QuickBooks, so nothing is blocked: Neo is told when one goes out with a ⛔ line still on it. */
+function fdCheckSet_(key, ck, po, jobSite){
+  const old=document.querySelector('[data-fdchk="'+key+'"]'); if(old) old.remove();
+  if(!ck || !isOffice()) return;
+  const n=fdNoteEl(key); if(!n) return;
+  const items=ck.items||[], notes=ck.notes||[];
+  if(!items.length && !notes.length) return;
+  const ic=x=>x.ok===true?'✅':x.ok===false?(x.stop?'⛔':'⚠️'):'ℹ️';
+  const dateFix=!ck.sent && !ck.paid && items.some(x=>x.fix==='date' && x.ok===false);
+  const dk=dateFix?reg({po:po||'', jobSite:jobSite||'', inv:ck.inv||''}):'';
+  const head=ck.inv?`Invoice #${esc(ck.inv)}${ck.paid?' · paid':ck.sent?' · sent':' · not sent yet'}${ck.at?' · checked '+esc(fdWhen(ck.at)||ck.at):''}`:'';
+  n.insertAdjacentHTML('afterend', `<div class="card" data-fdchk="${esc(key)}" style="margin:8px 0 0;padding:10px 12px">
+    ${items.length?`<div class="small muted" style="font-weight:800;letter-spacing:.04em">${ck.sent?'AS IT WENT OUT':'READY TO SEND?'}</div>
+      ${head?`<div class="small muted" style="margin-top:2px">${head}</div>`:''}
+      ${items.map(x=>`<div class="small" style="margin-top:4px">${ic(x)} ${esc(x.t)}</div>`).join('')}`:''}
+    ${dateFix?`<div data-jfdate="${esc(dk)}"><button class="secondary" style="width:100%;margin-top:8px" onclick="jfDateToday_('${dk}',this)">📅 Date it today — right before you send it</button></div>`:''}
+    ${notes.length?`<div class="small muted" style="font-weight:800;letter-spacing:.04em;margin-top:${items.length?10:0}px">NOTES FROM THE BUILD — OFFICE ONLY</div>
+      ${notes.map(x=>`<div class="small" style="margin-top:4px">📝 ${x.inv?'#'+esc(x.inv)+' · ':''}${esc(x.note)}</div>`).join('')}`:''}
+  </div>`);
+}
+/* v201 - WHICH CUSTOMER? ASKED AT THE TAP, BEFORE CLAUDE STARTS (audit 7, fix 5: Lana Wagstaff's draft stopped twice on it, eight
+   minutes after each tap). The office found more than one QuickBooks customer for the job: one tap picks it, the office keeps
+   it with the job, and the build starts. */
+function invAskCust_(a){
+  const L=invList; if(!L) return toast(String((a&&a.question)||'Which customer is it for?'), 9000);
+  const old=document.getElementById('ilAsk'); if(old) old.remove();
+  const go=document.getElementById('ilGo'); if(!go) return toast(String(a.question||'Which customer is it for?'), 9000);
+  go.insertAdjacentHTML('beforebegin', `<div class="card" id="ilAsk" style="margin:10px 0 0;padding:10px 12px;border-color:var(--accent2)">
+    <div style="font-weight:700">Which customer is this invoice for?</div>
+    <div class="small muted" style="margin-top:2px">${esc(String(a.question||'').replace(/\s*\([^()]*\)\s*$/,''))} Your pick is kept with the job.</div>
+    ${(a.choices||[]).map(c=>`<button class="secondary" style="width:100%;margin-top:6px" onclick="invAskPick_('${esc(String(c.id))}')">Bill ${esc(c.name)}</button>`).join('')}
+  </div>`);
+  const box=document.getElementById('ilAsk'); if(box && box.scrollIntoView) box.scrollIntoView({behavior:'smooth', block:'center'});
+  toast('Pick the customer — then it builds.', 5000);
+}
+function invAskPick_(id){
+  const L=invList; if(!L) return;
+  L.billTo=String(id||'');
+  const box=document.getElementById('ilAsk'); if(box) box.innerHTML='<p class="small muted" style="margin:0"><span class="spin"></span> Building…</p>';
+  invListSave();
+}
 /* v180 - ANSWER IT HERE (Paul, 28 Nov: "If I come across these kinds of problems, I should be able to fix this up right
    in the app"). A build that stopped on a question - two QuickBooks customers that could be the bill-to, and the like -
    is answered under its message: a tap on one of the choices the question names, or an answer typed in. The office keeps
@@ -4698,6 +4744,7 @@ function fdWatch(po, jobSite, t0, opt){
     clearTimeout(w.timer); delete FD_WATCH[key];
     const b=fdBtn(key); if(b){ b.textContent=words.btn; b.disabled=!!words.ok; }
     const n=fdNoteEl(key); if(n) fdNoteSet_(key, words.msg, st);   // v180 - with the place to answer it
+    if(n && st && st.check) fdCheckSet_(key, st.check, po, jobSite);   // v201 - ready to send?
     if(words.ok && st && st.result && st.result.invoiceNo) fdQbSet_(key, st.result.invoiceNo);   // v175 - the job has its invoice now
     // The whole answer is under the button when the sheet is still open; a short pop-up then, so it
     // does not cover it. With the sheet closed the pop-up is the only place to say it, so it says it all.
@@ -4742,6 +4789,7 @@ function fdPeek(po, jobSite){
   api('finalStatus',{po:po, jobSite:jobSite, withQb:1},{bg:true, timeout:30000}).then(st=>{
     if(!st) return;
     if(st.qb!=null) fdQbSet_(key, st.qb);                                    // v175 - is there an invoice yet?
+    fdCheckSet_(key, st.check, po, jobSite);                                 // v201 - ready to send?
     if(st.state==='building' && st.initial){   // v180 - a Build Initial Draft running (office script v146)
       const n0=fdNoteEl(key); if(n0) n0.textContent='Claude is building the initial draft'+(st.requestedAt?' (started '+fmtTime(st.requestedAt)+')':'')+' — it is usually in QuickBooks in a few minutes.';
       return; }
@@ -4803,6 +4851,18 @@ async function reqInvoice(pk,stage,btn){
     // initial draft too (audit 4), whichever button asked
     if(r && r.refused && r.spot){ btn.textContent='✓ Already final — built on the spot'; btn.disabled=true; toast((r.note||'It is final already')+'.', 8000); return; }
     // v195 - built on the spot, then voided or deleted in QuickBooks: nothing for a final draft alone to finish (audit 5)
+    // v201 - the office read the invoice before starting Claude (audit 7, fix 6): finished by hand, sent, paid, or half marked up
+    if(r && r.refused && r.guard){
+      const fk=fdKey(ref.po||'', ref.jobSite), hand=r.guard==='hand', done=hand||r.guard==='sent'||r.guard==='paid';
+      btn.setAttribute('data-fd', fk);
+      btn.textContent=hand?'✅ Already final — finished by hand':r.guard==='sent'?'✓ Already sent':r.guard==='paid'?'✓ Already paid':'⚠ Not built — see below';
+      btn.disabled=done;
+      const msg=String(r.note||'It was not started').replace(/[.\s]+$/,'')+'.', fn=fdNoteEl(fk);
+      if(fn) fn.textContent=msg;
+      toast(msg, 9000);
+      if(hand || r.guard==='sent') setTimeout(()=>fdPeek(ref.po||'', ref.jobSite), 300);
+      return;
+    }
     if(r && r.refused && r.gone){ btn.textContent='Nothing to finish — build a new one'; btn.disabled=true; toast((r.note||'There is no draft to finish')+'.', 9000); return; }
     // v144 - Build Final Draft starts Claude too (its own routine, script v117). Say plainly when it
     // did NOT start: until v144 this said "requested" while nothing ever built it, and invoice 195
@@ -5268,8 +5328,9 @@ async function invListSave(){
   if(!items.some(it=>it.qty>0) && !confirm('No parts on the list — build a labour-only draft?')) return;
   btn.disabled=true; btn.textContent='Sending…';
   try{
-    const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true},{timeout:90000});
+    const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000});
     ilShelfAfter_(r);
+    if(r&&r.ask){ btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.snap=invSnap_(L); return invAskCust_(r.ask); }   // v201
     // v194 - a job invoiced on the spot gets no initial draft (audit 4): its invoice is final already
     if(r&&r.refused){ invList=null; closeSheet(); toast(String(r.note||'This job already has its invoice').replace(/[.\s]+$/,'')+'.', 9000); return; }
     if(r&&r.already){ toast('Not started: '+String(r.note||'another build is running').replace(/[.\s]+$/,'')+'.', 9000); btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.snap=invSnap_(L); return; }   // v175
@@ -5295,8 +5356,9 @@ async function invSkipBuild_(L, btn, items){
   if(!S.online) return toast('You need signal to build the invoice.');
   btn.disabled=true; btn.textContent='Starting Claude…';
   try{
-    const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, skip:true},{timeout:90000});
+    const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, skip:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000});
     ilShelfAfter_(r); L.savedAt=new Date().toISOString(); L.snap=invSnap_(L);
+    if(r&&r.ask){ btn.disabled=false; btn.textContent='✅ Build final draft now'; return invAskCust_(r.ask); }   // v201
     if(r&&r.refused){
       fdQbSet_(fk, r.invoiceNo||'');
       invList=null; navBack(); toast(String(r.note||'This job already has an invoice').replace(/[.\s]+$/,'')+'.', 9000); return;

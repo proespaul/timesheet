@@ -495,74 +495,7 @@ function jfWorkDays_(po, job) {
   });
   return out.sort();
 }
-/* v169 - THE OFFICE FINISHES WHAT THE BUILDS LEAVE (Paul, 7 Dec 2026):
- *  - "when we build a final draft, can we make sure we edit the date as well to go on the invoice date so that the net30 is
- *    more accurate for when we sent the invoice"
- *  - "if the hours are only for one day, lets put the day on the invoice lines as well"
- *  - "lets also stop putting memo on the customer box that could accidentally be sent"
- * Claude's two invoice routines are Paul's to edit, so the office does these itself, through its own QuickBooks connection,
- * the moment each draft reports in. It never touches an amount, a line's wording, the markup, an invoice that has been sent
- * or has a payment on it, or words Paul typed for the customer. Never throws: what it could not do is said in plain words. */
-function jfOursOnly_(cm, po) {      // the customer message holds nothing but our job line and/or the draft warning
-  var t = String(cm || '');
-  if (!t.trim()) return false;
-  var rest = t.split(/\r?\n/).filter(function (l) { return !jfJobRe_(po).test(l); }).join('\n')
-              .replace(/initial\s+draft(\s*-\s*not\s+for\s+sending)?/ig, '').replace(/[\s\-–—.:]+/g, '');
-  return !rest;
-}
-function jfPolish_(po, job, no, stage) {
-  var out = { did: [], issue: '', inv: null };
-  no = String(no || '').replace(/[^0-9A-Za-z-]/g, '');
-  if (!no || !po) return out;
-  var inv = null;
-  try { var got = qboQuery_("select * from Invoice where DocNumber = '" + no + "'").Invoice || [];
-        if (got.length !== 1) { out.issue = got.length ? 'two invoices are numbered ' + no : ''; return out; } inv = got[0]; }
-  catch (e) { out.issue = 'QuickBooks could not be reached to finish it (' + String(e && e.message || e).slice(0, 120) + ')'; return out; }
-  var pn = String(inv.PrivateNote || ''), cm = String((inv.CustomerMemo && inv.CustomerMemo.value) || '');
-  var total = jfR2_(inv.TotalAmt), bal = inv.Balance == null ? total : jfR2_(inv.Balance);
-  if (String(inv.EmailStatus || 'NotSet') === 'EmailSent' || bal < total - 0.005) return out;   // the customer has it, or has paid: as it is
-  var initial = /initial draft/i.test(pn);
-  if ((stage === 'final') === initial) return out;                                             // not the draft this was asked about
-  var body = { Id: String(inv.Id), SyncToken: String(inv.SyncToken == null ? '0' : inv.SyncToken), sparse: true }, n0 = 3, tz = Session.getScriptTimeZone() || 'America/Edmonton';
-  var ours = jfOursOnly_(cm, po);
-  if (stage === 'initial') {
-    // the job line moves from the customer message to the private memo, which still says INITIAL DRAFT
-    if (!ours) return out;
-    if (!jfJobRe_(po).test(pn)) body.PrivateNote = ('Job ' + po + ' - ' + pn).slice(0, 4000);
-    body.CustomerMemo = { value: '' };
-  } else {
-    if (!jfJobRe_(po).test(pn) && !jfPoRe_(po).test(pn + ' ' + cm)) { out.issue = 'invoice #' + no + ' does not name job ' + po + ', so its date was left alone'; return out; }
-    var today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-    var tv = String((inv.SalesTermRef && inv.SalesTermRef.value) || ''), term = JF_.TERMS[tv] != null ? tv : JF_.TERM_DEFAULT, due = jfAddDays_(today, JF_.TERMS[term]);
-    if (String(inv.TxnDate || '') !== today || String(inv.DueDate || '') !== due) { body.TxnDate = today; body.SalesTermRef = { value: term }; body.DueDate = due; }
-    var wd = []; try { wd = jfWorkDays_(po, job); } catch (eW) {}
-    var all = inv.Line || [], items = all.filter(function (l) { return l.DetailType === 'SalesItemLineDetail'; });
-    var odd = all.filter(function (l) { return l.DetailType !== 'SalesItemLineDetail' && l.DetailType !== 'SubTotalLineDetail'; });
-    if (wd.length === 1 && items.length && !odd.length && items.some(function (l) { return String((l.SalesItemLineDetail || {}).ServiceDate || '') !== wd[0]; })) {
-      body.Line = items.map(function (l) {
-        var c = JSON.parse(JSON.stringify(l)); delete c.LineNum; delete c.CustomExtensions;
-        if (c.SalesItemLineDetail) { delete c.SalesItemLineDetail.ItemAccountRef; c.SalesItemLineDetail.ServiceDate = wd[0]; }
-        return c; });
-    }
-    if (ours) body.CustomerMemo = { value: '' };
-  }
-  if (Object.keys(body).length <= n0) return out;
-  var back = null;
-  try { back = (qboApi_('post', 'invoice', body) || {}).Invoice || null; }
-  catch (e) { out.issue = 'QuickBooks did not take the change (' + String(e && e.message || e).slice(0, 160) + ')'; return out; }
-  if (!back) { out.issue = 'QuickBooks did not answer the change'; return out; }
-  out.inv = back;
-  var fmt = function (d) { var a = String(d).split('-').map(Number); return Utilities.formatDate(new Date(a[0], a[1] - 1, a[2], 12), tz, 'MMM d'); };
-  if (body.TxnDate) out.did.push('dated ' + fmt(back.TxnDate || body.TxnDate) + ', due ' + fmt(back.DueDate || body.DueDate));
-  if (body.Line) out.did.push('lines dated ' + fmt(body.Line[0].SalesItemLineDetail.ServiceDate) + ', the day the work was done');
-  if (body.CustomerMemo) out.did.push(String((back.CustomerMemo && back.CustomerMemo.value) || '').trim() ? '' : 'the job line taken out of the customer message');
-  out.did = out.did.filter(String);
-  if (Math.abs(jfR2_(back.TotalAmt) - total) > 0.005) out.issue = 'its total moved from $' + total.toFixed(2) + ' to $' + jfR2_(back.TotalAmt).toFixed(2) + ' - check it in QuickBooks';
-  if (body.CustomerMemo && String((back.CustomerMemo && back.CustomerMemo.value) || '').trim()) out.issue = (out.issue ? out.issue + '; ' : '') + 'QuickBooks kept the customer message';
-  try { qbInvoicesPost_({ email: 'system' }, { invoices: [back], by: 'Office tidy-up' }); } catch (eQ) {}
-  try { log_({ email: 'system' }, 'invoiceTidy', job, po, 'invoice #' + no + ' (' + stage + '): ' + (out.did.join('; ') || 'nothing') + (out.issue ? ' - ' + out.issue : '')); } catch (eL) {}
-  return out;
-}
+/* v169's jfPolish_ (the office finishing a draft) is now InvoiceWatch.gs (v170): one treatment for every invoice. */
 function jfHours_(po, job) {
   var sys = jfSys_(), hf = jfHoursOnFile_(po, job), emps = {}, rates = {};
   listEmployees_(sys).employees.forEach(function (e) { emps[lc_(e.email)] = e; rates[lc_(e.email)] = Number(e.permissions && e.permissions.chargeRate) || 0; });
