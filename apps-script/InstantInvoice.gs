@@ -484,6 +484,17 @@ function jfNotes_(list) {
   var s = out.map(function (t) { return t.charAt(0).toUpperCase() + t.slice(1); }).join('. ');
   return s;
 }
+/* v168 - THE DAYS THE HOURS WERE WORKED (Paul, 7 Dec: "if the hours are only for one day, lets put the day on
+ * the invoice lines as well"). The days of every closed PRO entry with hours on this job, oldest first. */
+function jfWorkDays_(po, job) {
+  var seen = {}, out = [];
+  (jfHoursOnFile_(po, job).entries || []).forEach(function (e) {
+    if (e.open || !(Number(e.hours) > 0) || JF_.NOT_PRO[lc_(e.company)]) return;
+    var d = String(e.date || '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && !seen[d]) { seen[d] = 1; out.push(d); }
+  });
+  return out.sort();
+}
 function jfHours_(po, job) {
   var sys = jfSys_(), hf = jfHoursOnFile_(po, job), emps = {}, rates = {};
   listEmployees_(sys).employees.forEach(function (e) { emps[lc_(e.email)] = e; rates[lc_(e.email)] = Number(e.permissions && e.permissions.chargeRate) || 0; });
@@ -517,8 +528,11 @@ function jfHours_(po, job) {
   var lines = [];
   if (j.hours > 0) lines.push({ role: 'journeyman', item: JF_.ITEM_J, rate: JF_.RATE_J, qty: j.hours, desc: jDesc });
   if (a.hours > 0) lines.push({ role: 'apprentice', item: JF_.ITEM_A, rate: JF_.RATE_A, qty: a.hours, desc: jDesc || shared });
+  // v168 - one day of work: that day goes on the invoice's lines (ServiceDate)
+  var dset = {}; order.forEach(function (em) { if (billed[em]) people[em].shifts.forEach(function (sh) { var d = String(sh.date || '').slice(0, 10); if (/^\d{4}-\d{2}-\d{2}$/.test(d) && sh.hours > 0) dset[d] = 1; }); });
+  var days = Object.keys(dset).sort();
   return { lines: lines, open: hf.open || [], pending: jfR2_(pending), people: ppl, unknown: unknown, rates: rates,
-           bare: j.hours > 0 && a.hours > 0 && !jDesc && !!shared };
+           bare: j.hours > 0 && a.hours > 0 && !jDesc && !!shared, days: days, oneDay: days.length === 1 ? days[0] : '' };
 }
 
 /* ---------------- the customer in QuickBooks ---------------- */
@@ -1097,6 +1111,7 @@ function jfBuild_(user, po, job, p) {
   var line = function (item, qty, rate, amount, desc) {
     var l = { DetailType: 'SalesItemLineDetail', Amount: jfR2_(amount), SalesItemLineDetail: { ItemRef: { value: item }, Qty: qty, UnitPrice: rate, TaxCodeRef: { value: JF_.TAX } } };
     if (desc) l.Description = String(desc).slice(0, 4000);
+    if (H.oneDay) l.SalesItemLineDetail.ServiceDate = H.oneDay;   // v168 - all the hours on one day: that day on every line
     return l;
   };
   var lines = H.lines.map(function (l) { return line(l.item, l.qty, l.rate, l.qty * l.rate, l.desc); });
@@ -1126,10 +1141,12 @@ function jfBuild_(user, po, job, p) {
   // v157 - payment terms, as on every invoice in the books: the customer's own terms in QuickBooks, else Net 30
   var term = JF_.TERMS[String(cust.terms || '')] != null ? String(cust.terms) : JF_.TERM_DEFAULT, due = jfAddDays_(today, JF_.TERMS[term]);
   var body = { CustomerRef: { value: C.id }, DocNumber: N.doc, TxnDate: today, SalesTermRef: { value: term }, DueDate: due, Line: lines, GlobalTaxCalculation: 'TaxExcluded',
-    CustomerMemo: { value: ('Job ' + po + (J.address ? ' - ' + J.address : '')).slice(0, 1000) },
+    // v168 (Paul, 7 Dec: "lets also stop putting memo on the customer box that could accidentally be sent") - nothing in
+    // the customer message (CustomerMemo). The job line lives in the private memo only, which still starts "Job <PO>" so
+    // the final-draft task and the "already invoiced" check find it.
     // v159 - the memo prints on customer statements (Intuit) and is read by the final-draft task and the "already invoiced"
     // check (audit 3): the job and the day only. What to check stays in the app (Final drafts row, Activity Log, Today).
-    PrivateNote: ('Job ' + po + ' - built on the spot ' + today).slice(0, 4000) };
+    PrivateNote: ('Job ' + po + (J.address ? ' - ' + J.address : '') + ' - built on the spot ' + today).slice(0, 4000) };
   if (email) body.BillEmail = { Address: email };
   var made = qboApi_('post', 'invoice', body), inv = made && made.Invoice;
   if (!inv || !inv.Id) throw new Error('QuickBooks did not return the new invoice.');
