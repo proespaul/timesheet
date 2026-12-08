@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 202;   // v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+const APP_V = 203;   // v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
 // const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
@@ -4653,6 +4653,7 @@ function invDoneSheet_(ref, st, r){
       : notes.length?`<div class="card" style="margin:8px 0;padding:10px 12px"><div class="small muted" style="font-weight:800;letter-spacing:.04em">GOOD TO KNOW</div>
         ${notes.map(x=>`<div class="small" style="margin-top:4px">${/^(check|not finished)/i.test(x)?'⚠️':'•'} ${esc(x)}</div>`).join('')}</div>`:''}
     ${res.closeIssue&&res.closeNote?`<p class="small" style="color:var(--bad)">⚠ ${esc(res.closeNote)}</p>`:''}
+    ${r&&r._listNot?`<p class="small" style="color:var(--bad)">⚠ The parts list itself was not saved (the invoice is built from it all the same). Open the parts list again and tap Save.</p>`:''}
     ${fin?`<p class="small">Read it once in QuickBooks, then send it from there when you are ready. The job turns <b>Invoiced</b> once it has gone out.</p>`
       : `<p class="small">${init?'Check it in QuickBooks and correct anything that is off: parts, quantities, hours, wording. When it is right, build the final draft: the parts become one Materials line with the markup.':'Fix what it says, then build the final draft.'}</p>
          <button style="width:100%;margin-top:6px" data-fd="${esc(key)}" onclick="reqInvoice('${pk}','final',this)">✅ Build final draft</button>`}
@@ -4668,14 +4669,32 @@ function invDoneSheet_(ref, st, r){
 }
 /* The office stopped before building anything, on something that is fixed on the list itself (a part with no cost, a rate
    not set, nothing to bill): said above the Build button; the list stays open and is saved. */
-function invStopCard_(st){
+/* v203 - THE LIST IS SAVED BESIDE THE BUILD. Saving the parts list (and taking its shelf parts off the shelf) took two or
+   three seconds of every build. The build now carries the list itself (listLater: the office bills exactly what it was sent)
+   and the very same Save as the 💾 button goes out at the same moment, as a request of its own. sv: how that save went. */
+function invListSaveBg_(L, items){
+  return api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:false},{bg:true, timeout:60000})
+    .then(x=>({ok:true, r:x}), e=>({ok:false, msg:String((e&&e.message)||'no answer')}));
+}
+/* what came off the shelf is in the save's answer (in the build's own, from an office before v174) */
+function invShelfOf_(r, sv){
+  const has=x=>!!(x&&x.shelf&&(((x.shelf.taken||[]).length)||((x.shelf.back||[]).length)||x.shelf.error));
+  if(r && sv && sv.ok && sv.r && (has(sv.r) || !has(r))) r.shelf=sv.r.shelf;
+  return r;
+}
+function invListSaved_(L, sv){
+  if(sv && sv.ok){ L.savedAt=(sv.r&&sv.r.savedAt)||new Date().toISOString(); L.snap=invSnap_(L); return true; }
+  toast('⚠ The parts list itself was not saved ('+((sv&&sv.msg)||'no answer')+'). Open it and tap Save.', 10000);
+  return false;
+}
+function invStopCard_(st, saved){
   const old=document.getElementById('ilAsk'); if(old) old.remove();
   const go=document.getElementById('ilGo'), msg=String((st&&st.result&&st.result.note)||'It was not built.');
   if(!go) return toast(msg, 12000);
   go.insertAdjacentHTML('beforebegin', `<div class="card" id="ilAsk" style="margin:10px 0 0;padding:10px 12px;border-color:var(--bad)">
     <div style="font-weight:700">⚠ Not built yet</div>
     <div class="small" style="margin-top:2px">${esc(msg)}</div>
-    <div class="small muted" style="margin-top:4px">Your list is saved. Nothing was put in QuickBooks.</div></div>`);
+    <div class="small muted" style="margin-top:4px">${saved===false?'Nothing was put in QuickBooks.':'Your list is saved. Nothing was put in QuickBooks.'}</div></div>`);
   const box=document.getElementById('ilAsk'); if(box && box.scrollIntoView) box.scrollIntoView({behavior:'smooth', block:'center'});
   toast('Not built — the reason is above the button.', 5000);
 }
@@ -4971,11 +4990,11 @@ async function reqInvoice(pk,stage,btn){
         // v145 - the button now reports the answer itself (see fdWatch): no more "go and look in QuickBooks".
         const fk=fdKey(ref.po||'', ref.jobSite);
         btn.setAttribute('data-fd', fk);
-        btn.textContent='⚡ Claude is building it…';
+        btn.textContent=(ok && r.officeWhy) ? '⚡ Claude is building it…' : '⚡ Building it…';
         fdWatch(ref.po||'', ref.jobSite);
         // Said under the button, not in a pop-up: the pop-up sat on top of the very button that reports.
         const say = ok ? (r.officeWhy?'The office could not build this one itself ('+r.officeWhy+'), so Claude is on it. ':'')+'Usually about a minute. You can close this — a message comes up when it is done.'
-                       : 'Claude was already on this one'+(r.startedAt?' (started '+r.startedAt+')':'')+'. A message comes up when it is done.';
+                       : 'This one was already being built'+(r.startedAt?' (started '+r.startedAt+')':'')+'. A message comes up when it is done.';
         const fn=fdNoteEl(fk);
         if(fn) fn.textContent=say; else toast(ok?'Final draft started — usually about a minute.':say, 5000);
       } else {
@@ -5438,19 +5457,21 @@ async function invListSave(){
   if(L.skip) return invSkipBuild_(L, btn, items);
   if(!items.some(it=>it.qty>0) && !confirm('No parts on the list — build a labour-only draft?')) return;
   btn.disabled=true; btn.textContent='⚡ Building it…';   // v202
+  const saveP=invListSaveBg_(L, items);   // v203 - the list's own save, beside the build
   try{
-    const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000});
+    const r=invShelfOf_(await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, listLater:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000}), await saveP);
+    const saved=invListSaved_(L, await saveP); if(r && !saved) r._listNot=true;
     ilShelfAfter_(r);
-    if(r&&r.ask){ btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.snap=invSnap_(L); return invAskCust_(r.ask); }   // v201
+    if(r&&r.ask){ btn.disabled=false; btn.textContent='🧾 Build initial draft'; return invAskCust_(r.ask); }   // v201
     // v202 - the office built it in this same tap (or stopped on something fixed right here on the list)
     if(r&&r.status){
-      if(r.status.state==='stopped'){ btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.savedAt=new Date().toISOString(); L.snap=invSnap_(L); return invStopCard_(r.status); }
+      if(r.status.state==='stopped'){ btn.disabled=false; btn.textContent='🧾 Build initial draft'; return invStopCard_(r.status, saved); }
       const ref0=L.ref; invList=null;
       return invDoneSheet_(ref0, r.status, r);
     }
     // v194 - a job invoiced on the spot gets no initial draft (audit 4): its invoice is final already
     if(r&&r.refused){ invList=null; closeSheet(); toast(String(r.note||'This job already has its invoice').replace(/[.\s]+$/,'')+'.', 9000); return; }
-    if(r&&r.already){ toast('Not started: '+String(r.note||'another build is running').replace(/[.\s]+$/,'')+'.', 9000); btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.snap=invSnap_(L); return; }   // v175
+    if(r&&r.already){ toast('Not started: '+String(r.note||'another build is running').replace(/[.\s]+$/,'')+'.', 9000); btn.disabled=false; btn.textContent='🧾 Build initial draft'; return; }   // v175
     delete (S._fdQb||{})[fdKey(L.ref.po||'', L.ref.jobSite)];   // v175 - an invoice is on its way: ask again next time
     invList=null; closeSheet();
     toast((r&&r.fired
@@ -5473,13 +5494,15 @@ async function invSkipBuild_(L, btn, items){
   if(warn.length && !confirm(warn.join('\n\n')+'\n\nBuild the final draft anyway?')) return;
   if(!S.online) return toast('You need signal to build the invoice.');
   btn.disabled=true; btn.textContent='⚡ Building it…';   // v202
+  const saveP=invListSaveBg_(L, items);   // v203 - the list's own save, beside the build
   try{
-    const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, skip:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000});
-    ilShelfAfter_(r); L.savedAt=new Date().toISOString(); L.snap=invSnap_(L);
+    const r=invShelfOf_(await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, skip:true, listLater:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000}), await saveP);
+    const saved=invListSaved_(L, await saveP); if(r && !saved) r._listNot=true;
+    ilShelfAfter_(r);
     if(r&&r.ask){ btn.disabled=false; btn.textContent='✅ Build final draft now'; return invAskCust_(r.ask); }   // v201
     // v202 - the office built both halves in this same tap (or stopped on something fixed right here on the list)
     if(r&&r.status){
-      if(r.stopped && r.status.state==='stopped'){ btn.disabled=false; btn.textContent='✅ Build final draft now'; return invStopCard_(r.status); }
+      if(r.stopped && r.status.state==='stopped'){ btn.disabled=false; btn.textContent='✅ Build final draft now'; return invStopCard_(r.status, saved); }
       const ref0=L.ref; invList=null;
       return invDoneSheet_(ref0, r.status, r);
     }

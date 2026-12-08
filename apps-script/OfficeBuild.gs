@@ -360,8 +360,24 @@ function obEndBlank_(po) {
 /* The invoice number (and the last day worked, when the row has no End Date) on the PO Log row. A draft changes no status
  * and moves no folders (jobInvoicedCore_, draft). Returns the close-out words the app shows: "✓ ..." changed something,
  * "⚠ ..." could not, '' nothing to do. */
+/* Is the number already on the job's PO Log row (and its End Date filled, when there is a last day to give)? Then there
+ * is nothing to write there: a final draft built on an initial one the office recorded a minute ago. */
+function obLogHas_(po, doc, lastDay) {
+  var want = poKeyV_(po), d = String(doc || '').trim();
+  if (!want || !d || !CONFIG.PO_QB_COL) return false;
+  var vals = poRows_(Math.max(CONFIG.PO_NUMBER_COL, CONFIG.PO_QB_COL, CONFIG.PO_ENDDATE_COL || 0));
+  for (var i = 0; i < vals.length; i++) {
+    if (poKeyV_(vals[i][CONFIG.PO_NUMBER_COL - 1]) !== want) continue;
+    var nums = String(vals[i][CONFIG.PO_QB_COL - 1] == null ? '' : vals[i][CONFIG.PO_QB_COL - 1]).split(/[^A-Za-z0-9-]+/).filter(String);
+    if (nums.indexOf(d) < 0) return false;
+    if (lastDay && CONFIG.PO_ENDDATE_COL && !String(vals[i][CONFIG.PO_ENDDATE_COL - 1] == null ? '' : vals[i][CONFIG.PO_ENDDATE_COL - 1]).trim()) return false;
+    return true;
+  }
+  return false;
+}
 function obPoLog_(po, job, doc, invDate, lastDay) {
   var notes = [], issue = false, changed = false;
+  try { if (obLogHas_(po, doc, lastDay)) return ''; } catch (eHas) {}
   var payload = { po: po, jobSite: job, invoiceNo: String(doc), invoiceDate: invDate || iwToday_(), foldersByPo: true, draft: true };
   try { if (lastDay && obEndBlank_(po)) payload.endDate = lastDay; } catch (eE) {}
   try {
@@ -711,6 +727,8 @@ function obFinalPlan_(inv, po, job, row, tm) {
 /* The customer's email for the invoice's own billing email (setting it sends nothing): the QuickBooks record's, else the PO Log's. */
 function obEmailFor_(inv, po) {
   var ok = function (s) { return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(s || '').trim()); }, id = String((inv.CustomerRef && inv.CustomerRef.value) || '').replace(/[^0-9]/g, '');
+  // v174 - the customer list the office already holds (kept five minutes) has it; QuickBooks is asked only when that one has none
+  try { if (id) { var held = ''; jfCustomers_().forEach(function (c) { if (String(c.id) === id) held = c.email; }); if (ok(held)) return String(held).trim(); } } catch (e0) {}
   try { if (id) { var c = (qboQuery_("select Id, PrimaryEmailAddr from Customer where Id = '" + id + "'").Customer || [])[0]; var e = c && c.PrimaryEmailAddr && c.PrimaryEmailAddr.Address; if (ok(e)) return String(e).trim(); } } catch (e1) {}
   try { var pf = poFacts_(po); if (pf && ok(pf.email)) return String(pf.email).trim(); } catch (e2) {}
   return '';
@@ -901,12 +919,12 @@ function invoiceWarm_(user, p) {
  * (An initial test uses the parts list last SAVED for the job.)
  * ===================================================================================================================== */
 var OB_TEST_TAB_ = 'Office self-test';
-var OB_TEST_HEADERS_ = ['Asked at', 'PO', 'Stage (initial / final)', 'Status (leave blank to run)', 'What the office would build - nothing is written to QuickBooks', 'Seconds'];
-function obDry_(po, stage) {
+var OB_TEST_HEADERS_ = ['Asked at', 'PO', 'Stage (initial / final; add "timed" to run it as the tap would)', 'Status (leave blank to run)', 'What the office would build - nothing is written to QuickBooks', 'Seconds'];
+function obDry_(po, stage, quick) {   // quick: as the tap itself would run - the hours read once, the quick way, no comparison
   var t0 = Date.now(), sys = jfSys_(), L = [];
   try { if (!qboVaultGet_('QBO_REALM')) return 'QuickBooks is not connected to the office.'; } catch (e0) { return 'QuickBooks is not connected to the office.'; }
   var J = jfJob_(po, ''), job = J.job || po;
-  L.push(obHoursCheck_(po, job));
+  if (!quick) L.push(obHoursCheck_(po, job));
   var line = function (qty, unit, amount, desc) { return '  ' + qty + ' x ' + iwMoney_(unit) + ' = ' + iwMoney_(amount) + '  ' + String(desc || '(no description)'); };
   if (stage === 'final') {
     var F = obFinal_(sys, po, job, { dry: true, t0: t0 });
@@ -950,9 +968,15 @@ function obHoursCheck_(po, job) {
   try { fast = jobHoursRead_(sys, po, job, true); } catch (e) { why = obErr_(e); }
   var t1 = Date.now(), full = jobHoursRead_(sys, po, job, false), t2 = Date.now();
   JF_HF_[String(po || '') + '|' + String(job || '')] = full;
+  var probe = '';
+  try { var d5 = String(po || '').replace(/\D/g, '');
+    if (d5.length === 5) { var p0 = Date.now(), all = masterSs_().createTextFinder(d5.split('').join('\\D*')).useRegularExpression(true).findAll(), p1 = Date.now(), tabs = {};
+      all.slice(0, 150).forEach(function (r) { tabs[r.getSheet().getName()] = (tabs[r.getSheet().getName()] || 0) + (r.getRow() > 0 && r.getColumn() > 0 ? 1 : 0); });
+      probe = '\n(One search of the whole workbook instead: ' + all.length + ' cell(s) in ' + sec(p1 - p0) + ' s; placing ' + Math.min(150, all.length) + ' of them took ' + sec(Date.now() - p1) + ' s, on ' + Object.keys(tabs).length + ' tab(s).)'; }
+  } catch (eP) { probe = '\n(One search of the whole workbook could not be timed: ' + obErr_(eP) + ')'; }
   var out = 'Hours on file: ' + (full.entries || []).length + ' shift(s), every timesheet read in ' + sec(t2 - t1) + ' s. The quick read ';
-  if (!fast) return out + 'did not answer (' + (why || 'not a job it can answer for') + ').';
-  if (JSON.stringify(fast) === JSON.stringify(full)) return out + 'took ' + sec(t1 - t0) + ' s and gives EXACTLY THE SAME answer.';
+  if (!fast) return out + 'did not answer (' + (why || 'not a job it can answer for') + ').' + probe;
+  if (JSON.stringify(fast) === JSON.stringify(full)) return out + 'took ' + sec(t1 - t0) + ' s and gives EXACTLY THE SAME answer.' + probe;
   var ids = function (x) { return (x.entries || []).map(function (e) { return e.id; }); }, a = ids(fast), b = ids(full);
   return out + 'took ' + sec(t1 - t0) + ' s and gives A DIFFERENT ANSWER: ' + a.length + ' shift(s); only in the quick read: ' + (a.filter(function (x) { return b.indexOf(x) < 0; }).join(', ') || 'none') +
     '; only in the full read: ' + (b.filter(function (x) { return a.indexOf(x) < 0; }).join(', ') || 'none') + '.';
@@ -965,11 +989,11 @@ function obSelfTest_() {
   for (var i = 0; i < vals.length && done < 2; i++) {
     var po = String(vals[i][1] == null ? '' : vals[i][1]).trim(), st = String(vals[i][3] == null ? '' : vals[i][3]).trim();
     if (!po || st) continue;
-    var stage = /^\s*f/i.test(String(vals[i][2] == null ? '' : vals[i][2])) ? 'final' : 'initial', t0 = Date.now(), res = '', ok = true;
+    var stCell = String(vals[i][2] == null ? '' : vals[i][2]), stage = /^\s*f/i.test(stCell) ? 'final' : 'initial', quick = /quick|fast|timed/i.test(stCell), t0 = Date.now(), res = '', ok = true;
     sh.getRange(i + 2, 4).setValue('running');
     try { SpreadsheetApp.flush(); } catch (eFl) {}
     var tW = Date.now() - t0; t0 = Date.now();
-    try { JF_HF_ = {}; JF_LOG_ = null; IW_RUN_.mi = {}; IW_RUN_.hours = {}; poMemoOn_(); res = obDry_(po, stage) + '\n(marking this row "running" took ' + (Math.round(tW / 100) / 10) + ' s)'; }
+    try { JF_HF_ = {}; JF_LOG_ = null; IW_RUN_.mi = {}; IW_RUN_.hours = {}; poMemoOn_(); res = obDry_(po, stage, quick) + '\n(marking this row "running" took ' + (Math.round(tW / 100) / 10) + ' s)'; }
     catch (e) { ok = false; res = 'FAILED: ' + String((e && e.stack) || (e && e.message) || e).slice(0, 2000); }
     sh.getRange(i + 2, 4, 1, 3).setValues([[(ok ? 'done ' : 'failed ') + iwNow_(), txt_(String(res).slice(0, 45000)), Math.round((Date.now() - t0) / 100) / 10]]);
     done++;
