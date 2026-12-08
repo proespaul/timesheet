@@ -36,6 +36,7 @@ var OB_ = {
   SHEET_FLAG: 0.5,       // Paul's threshold: a day more than half an hour apart between the hour sheet and the app
   SHEET_SECS: 1800       // the hour-sheet comparison is kept half an hour, while the app's hours on the job stand as they were
 };
+function obBusy_() { try { CacheService.getScriptCache().put('ob_recent', '1', 150); } catch (e) {} }   // v175 - an invoice build is under way (cvMaybeBuild_ waits)
 function obOn_() { try { return PropertiesService.getScriptProperties().getProperty(OB_.ON) !== '0'; } catch (e) { return true; } }
 /* action "officeBuildSet" { on } (admins): the office builds the drafts itself (on) - or Claude does, as before (off). */
 function officeBuildSet_(user, p) {
@@ -228,6 +229,7 @@ function obWords_() {
 }
 /* items: [{sku, desc}] -> [{ n: the words, k: part | misc | tool, by: list | ai | plain }], same order */
 function obNames_(items) {
+  if (!items || !items.length) return [];
   var words = obWords_(), out = [], miss = [];
   items.forEach(function (it, i) {
     var w = words[obWordKey_(it.sku, it.desc)];
@@ -900,7 +902,7 @@ function invoiceWarm_(user, p) {
   requireAdmin_(user);
   var po = String((p && p.po) || '').trim(), job = String((p && p.jobSite) || '').trim(), out = { ok: true, fast: obOn_() };
   if (!out.fast || !po) return out;
-  poMemoOn_();
+  poMemoOn_(); obBusy_();
   try { if (!qboVaultGet_('QBO_REALM')) { out.fast = false; return out; } } catch (e0) { out.fast = false; return out; }
   try { jfCustomers_(); } catch (e1) {}
   try { var items = (Array.isArray(p.items) ? p.items : []).filter(function (it) { return it && (it.sku || it.desc) && !isPermitSku_(it.sku); }).slice(0, 200)
