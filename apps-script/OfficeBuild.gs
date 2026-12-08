@@ -34,7 +34,7 @@ var OB_ = {
   BUSY_SECS: 240,        // one build of a job at a time: a claim nobody released lapses after four minutes
   MIN_HOURS: 0.1,        // a shift under six minutes is a test or a mis-tap: listed, never billed (the invoice skill's rule)
   SHEET_FLAG: 0.5,       // Paul's threshold: a day more than half an hour apart between the hour sheet and the app
-  SHEET_SECS: 900
+  SHEET_SECS: 1800       // the hour-sheet comparison is kept half an hour, while the app's hours on the job stand as they were
 };
 function obOn_() { try { return PropertiesService.getScriptProperties().getProperty(OB_.ON) !== '0'; } catch (e) { return true; } }
 /* action "officeBuildSet" { on } (admins): the office builds the drafts itself (on) - or Claude does, as before (off). */
@@ -350,11 +350,7 @@ function obSummary_(partLines, hasPermit) {
 function obEndBlank_(po) {
   var want = poKeyV_(po);
   if (!want || !CONFIG.PO_ENDDATE_COL) return false;
-  var ss = SpreadsheetApp.openById(CONFIG.PO_SPREADSHEET_ID), sh = poTab_(ss, CONFIG.PO_SHEET_NAME);
-  if (!sh) return false;
-  var hdr = poHeader_(sh, 'po number'), headerRow = hdr ? hdr.row : CONFIG.PO_HEADER_ROWS, last = sh.getLastRow();
-  if (last <= headerRow) return false;
-  var vals = sh.getRange(headerRow + 1, 1, last - headerRow, Math.max(CONFIG.PO_ENDDATE_COL, CONFIG.PO_NUMBER_COL)).getValues();
+  var vals = poRows_(Math.max(CONFIG.PO_ENDDATE_COL, CONFIG.PO_NUMBER_COL));   // v173 - the build's one read of the PO Log
   for (var i = 0; i < vals.length; i++) {
     if (poKeyV_(vals[i][CONFIG.PO_NUMBER_COL - 1]) !== want) continue;
     return !String(vals[i][CONFIG.PO_ENDDATE_COL - 1] == null ? '' : vals[i][CONFIG.PO_ENDDATE_COL - 1]).trim();
@@ -369,7 +365,8 @@ function obPoLog_(po, job, doc, invDate, lastDay) {
   var payload = { po: po, jobSite: job, invoiceNo: String(doc), invoiceDate: invDate || iwToday_(), foldersByPo: true, draft: true };
   try { if (lastDay && obEndBlank_(po)) payload.endDate = lastDay; } catch (eE) {}
   try {
-    var res = withLock_(function () { return jobInvoicedCore_({ email: 'system' }, payload); });
+    var res = null;
+    try { res = withLock_(function () { return jobInvoicedCore_({ email: 'system' }, payload); }); } finally { poMemoDrop_(); }   // the PO Log changed: read again when next asked
     if (!res.row) {
       issue = true;
       notes.push(/FAILED/.test(String(res.log)) ? 'The PO Log could not be updated (' + String(res.log).replace(/^PO Log update FAILED:\s*/, '') + ')'
@@ -641,10 +638,12 @@ function obFind_(po, doc) {
  *   { stop: why }   change nothing, say why        { already: note }   it is final already: nothing to do
  *   { hand, mk }    its parts already carry the markup (finished by hand): never marked up again
  *   { body, ... }   the one save that makes it the final draft */
-function obFinalPlan_(inv, po, job, row) {
+function obFinalPlan_(inv, po, job, row, tm) {
+  tm = tm || function () {};
   var doc = String(inv.DocNumber || ''), pn = String(inv.PrivateNote || ''), initial = iwInitialMemo_(pn);
   var sent = String(inv.EmailStatus || 'NotSet') !== 'NotSet' || iwSent_(inv), paid = iwPaid_(inv);
   var L = iwLines_(inv), mi = iwMi_(po, job), mk = iwMarkup_(L, mi);
+  tm('record');
   if (!initial) {
     // THE MARKUP NEVER GOES ON TWICE. Without the words INITIAL DRAFT the only proof it is not on yet is every part
     // standing at the cost Paul confirmed (the Materials invoiced record): then the markup goes on - the memo is written
@@ -676,7 +675,9 @@ function obFinalPlan_(inv, po, job, row) {
   var pct = L.parts.length ? obTierPct_(costC) : 0, priceC = L.parts.length ? obMarkUpC_(costC, pct) : 0, matC = priceC + permitC, hasMat = L.parts.length > 0 || L.permits.length > 0;
   var S = hasMat ? obSummary_(L.parts, L.permits.length > 0) : { text: '', reworded: 0 };
   if (hasMat && !S.text) S.text = L.permits.length && !L.parts.length ? 'Electrical permit' : 'Materials';
+  tm('words');
   var H = null; try { H = iwHours_(po, job); } catch (eH) {}
+  tm('hours');
   var oneDay = H && H.oneDay ? H.oneDay : '', lastDay = H && H.days && H.days.length ? H.days[H.days.length - 1] : '';
   var itemOf = function (l) { return String((((l.SalesItemLineDetail || {}).ItemRef) || {}).value || ''); };
   var jl = L.labour.filter(function (l) { return itemOf(l) === JF_.ITEM_J; }), jDesc = jl.length === 1 ? String(jl[0].Description || '') : '', notes = [], gstKnown = true, gstC = 0, gstBase = 0;
@@ -719,12 +720,13 @@ function obEmailFor_(inv, po) {
  * the office could not even look (then Claude is started, as before). */
 function obFinal_(user, po, job, o) {
   o = o || {};
+  var marks = [], tLast = Date.now(), tm = function (k) { var n = Date.now(); marks.push(k + ' ' + (Math.round((n - tLast) / 100) / 10)); tLast = n; };   // where the seconds go
   var row = iwRow_(po) || {}; job = job || row.company || row.contact || po;
+  tm('job');
   var inv = o.inv || null, t0 = o.t0 || Date.now();
   var figNow = function (i) { if (!i) return {}; var tot = jfR2_(i.TotalAmt), tax = i.TxnTaxDetail && i.TxnTaxDetail.TotalTax != null ? jfR2_(i.TxnTaxDetail.TotalTax) : null;
     return { sub: tax == null ? '' : jfR2_(tot - tax), gst: tax == null ? '' : tax, total: tot, date: String(i.TxnDate || '') }; };
   var pre = o.note1 ? String(o.note1).trim() + ' ' : '';
-  var marks = [], tLast = Date.now(), tm = function (k) { var n = Date.now(); marks.push(k + ' ' + (Math.round((n - tLast) / 100) / 10)); tLast = n; };
   var stopRow = function (i, why) { if (o.dry) return { dry: true, stop: String(why), inv: i || null };
     return { row: obRow_(po, job, i ? String(i.DocNumber || '') : '', 'stopped', {}, pre + String(why).replace(/[.\s]+$/, '') + '.', o.reqId), state: 'stopped' }; };
   if (!inv) {
@@ -734,11 +736,11 @@ function obFinal_(user, po, job, o) {
     var f = null; try { f = obFind_(po, doc); } catch (eF) { return { fallback: true, why: 'QuickBooks could not be read (' + obErr_(eF) + ')' }; }
     if (f.stop) return stopRow(null, f.stop);
     inv = f.inv;
+    tm('find');
   }
   var plan = null, back = null, old = inv;
   for (var attempt = 0; attempt < 2; attempt++) {
-    try { plan = obFinalPlan_(inv, po, job, row); } catch (ePl) { return attempt ? stopRow(inv, 'The office could not work this invoice out (' + obErr_(ePl) + '). Nothing was changed') : { fallback: true, why: 'the office could not work the invoice out (' + obErr_(ePl) + ')' }; }
-    if (!attempt) tm('plan');
+    try { plan = obFinalPlan_(inv, po, job, row, attempt ? null : tm); } catch (ePl) { return attempt ? stopRow(inv, 'The office could not work this invoice out (' + obErr_(ePl) + '). Nothing was changed') : { fallback: true, why: 'the office could not work the invoice out (' + obErr_(ePl) + ')' }; }
     if (o.dry) { if (plan.body && !plan.hasEmail) plan.emailFor = obEmailFor_(inv, po); return { dry: true, plan: plan, inv: inv, marks: marks }; }   // the self-test: nothing written anywhere
     if (plan.stop) return stopRow(inv, plan.stop);
     if (plan.already !== undefined) {
@@ -880,6 +882,7 @@ function invoiceWarm_(user, p) {
   requireAdmin_(user);
   var po = String((p && p.po) || '').trim(), job = String((p && p.jobSite) || '').trim(), out = { ok: true, fast: obOn_() };
   if (!out.fast || !po) return out;
+  poMemoOn_();
   try { if (!qboVaultGet_('QBO_REALM')) { out.fast = false; return out; } } catch (e0) { out.fast = false; return out; }
   try { jfCustomers_(); } catch (e1) {}
   try { var items = (Array.isArray(p.items) ? p.items : []).filter(function (it) { return it && (it.sku || it.desc) && !isPermitSku_(it.sku); }).slice(0, 200)
@@ -903,16 +906,17 @@ function obDry_(po, stage) {
   var t0 = Date.now(), sys = jfSys_(), L = [];
   try { if (!qboVaultGet_('QBO_REALM')) return 'QuickBooks is not connected to the office.'; } catch (e0) { return 'QuickBooks is not connected to the office.'; }
   var J = jfJob_(po, ''), job = J.job || po;
+  L.push(obHoursCheck_(po, job));
   var line = function (qty, unit, amount, desc) { return '  ' + qty + ' x ' + iwMoney_(unit) + ' = ' + iwMoney_(amount) + '  ' + String(desc || '(no description)'); };
   if (stage === 'final') {
     var F = obFinal_(sys, po, job, { dry: true, t0: t0 });
-    if (F.fallback) return 'CLAUDE WOULD BE STARTED: ' + F.why;
-    var doc = String((F.inv && F.inv.DocNumber) || ''), who = String((F.inv && F.inv.CustomerRef && F.inv.CustomerRef.name) || '');
-    if (F.stop) return (doc ? 'Invoice #' + doc + ' - ' : '') + 'STOP: ' + F.stop;
+    if (F.fallback) return L.concat('CLAUDE WOULD BE STARTED: ' + F.why).join('\n');
+    var doc = String((F.inv && F.inv.DocNumber) || ''), who = String((F.inv && F.inv.CustomerRef && F.inv.CustomerRef.name) || ''), steps = 'Steps: ' + (F.marks || []).join(', ');
+    if (F.stop) return L.concat((doc ? 'Invoice #' + doc + ' - ' : '') + 'STOP: ' + F.stop).join('\n');
     var P = F.plan || {};
-    if (P.stop) return 'Invoice #' + doc + ' (' + who + ') - STOP: ' + P.stop;
-    if (P.already !== undefined) return 'Invoice #' + doc + ' (' + who + ') - ALREADY FINAL: nothing to do. ' + (P.already || '');
-    if (P.hand) return 'Invoice #' + doc + ' (' + who + ') - ALREADY HAS THE MARKUP (' + iwMoney_(P.mk.cost) + ' at cost, ' + iwMoney_(P.mk.price) + ' on the invoice' + iwPermitWords_(P.mk) + '): not marked up again.';
+    if (P.stop) return L.concat('Invoice #' + doc + ' (' + who + ') - STOP: ' + P.stop, steps).join('\n');
+    if (P.already !== undefined) return L.concat('Invoice #' + doc + ' (' + who + ') - ALREADY FINAL: nothing to do. ' + (P.already || ''), steps).join('\n');
+    if (P.hand) return L.join('\n') + '\n' + 'Invoice #' + doc + ' (' + who + ') - ALREADY HAS THE MARKUP (' + iwMoney_(P.mk.cost) + ' at cost, ' + iwMoney_(P.mk.price) + ' on the invoice' + iwPermitWords_(P.mk) + '): not marked up again.';
     L.push('Invoice #' + doc + ' (' + who + ') would become the FINAL DRAFT:');
     P.body.Line.forEach(function (l) { var d = l.SalesItemLineDetail || {}; L.push(line(d.Qty, d.UnitPrice, l.Amount, l.Description)); });
     L.push('Parts ' + obMoney_(P.costC) + (P.nParts ? ' + ' + P.pct + '% = ' + obMoney_(P.priceC) : '') + (P.permitC ? ' + permit at cost ' + obMoney_(P.permitC) : '') + (P.hasMat ? ' -> Materials ' + obMoney_(P.matC) : ' (no parts line)'));
@@ -924,19 +928,34 @@ function obDry_(po, stage) {
   }
   var list = invoiceMaterials_(sys, { po: po, jobSite: job });
   var bt = null; try { bt = ivBillTo_(po, job, null, sys); } catch (eB) { return 'The customer could not be settled: ' + obErr_(eB); }
-  if (bt && bt.ask) return 'ASK PAUL: ' + bt.question;
+  if (bt && bt.ask) return L.concat('ASK PAUL: ' + bt.question).join('\n');
+  var tPre = Math.round((Date.now() - t0) / 100) / 10;
   var A = obInitial_(sys, po, job, { _items: list.items || [] }, { billTo: bt, dry: true, t0: t0 });
-  if (A.fallback) return 'CLAUDE WOULD BE STARTED: ' + A.why;
-  if (A.stop) return 'STOP: ' + A.note;
-  if (A.exists) return 'ALREADY THERE: ' + A.note;
+  if (A.fallback) return L.concat('CLAUDE WOULD BE STARTED: ' + A.why).join('\n');
+  if (A.stop) return L.concat('STOP: ' + A.note).join('\n');
+  if (A.exists) return L.concat('ALREADY THERE: ' + A.note).join('\n');
   L.push('INITIAL DRAFT #' + A.doc + ' for ' + A.customer + ' (' + job + '), terms ' + A.term + ':' + (list.found ? '' : '  [no parts list is saved for this job: labour only]'));
   A.lines.forEach(function (l) { L.push(line(l.qty, l.unit, l.amount, l.desc)); });
   L.push('Labour ' + obMoney_(A.labC) + ', parts at cost ' + obMoney_(A.partsC) + (A.permitC ? ', permit ' + obMoney_(A.permitC) : '') + ', subtotal ' + obMoney_(A.labC + A.partsC + A.permitC) +
     (A.halves ? '  [' + A.halves + ' line(s) on exactly half a cent]' : ''));
   L.push('Memo: "' + A.memo + '"');
   if (A.notes.length) L.push('Notes: ' + A.notes.join(' '));
-  L.push('Steps: ' + (A.marks || []).join(', '));
+  L.push('Steps: before the build ' + tPre + ' (the hours check above included), ' + (A.marks || []).join(', '));
   return L.join('\n');
+}
+/* The job's hours read both ways - every timesheet (as every screen reads them today) and the quick read - set side by
+ * side. The build that follows uses the full read. */
+function obHoursCheck_(po, job) {
+  var sys = jfSys_(), sec = function (ms) { return String(Math.round(ms / 100) / 10); }, t0 = Date.now(), fast = null, why = '';
+  try { fast = jobHoursRead_(sys, po, job, true); } catch (e) { why = obErr_(e); }
+  var t1 = Date.now(), full = jobHoursRead_(sys, po, job, false), t2 = Date.now();
+  JF_HF_[String(po || '') + '|' + String(job || '')] = full;
+  var out = 'Hours on file: ' + (full.entries || []).length + ' shift(s), every timesheet read in ' + sec(t2 - t1) + ' s. The quick read ';
+  if (!fast) return out + 'did not answer (' + (why || 'not a job it can answer for') + ').';
+  if (JSON.stringify(fast) === JSON.stringify(full)) return out + 'took ' + sec(t1 - t0) + ' s and gives EXACTLY THE SAME answer.';
+  var ids = function (x) { return (x.entries || []).map(function (e) { return e.id; }); }, a = ids(fast), b = ids(full);
+  return out + 'took ' + sec(t1 - t0) + ' s and gives A DIFFERENT ANSWER: ' + a.length + ' shift(s); only in the quick read: ' + (a.filter(function (x) { return b.indexOf(x) < 0; }).join(', ') || 'none') +
+    '; only in the full read: ' + (b.filter(function (x) { return a.indexOf(x) < 0; }).join(', ') || 'none') + '.';
 }
 /* From the five-minute timer (keepWarm): at most two waiting rows a look. */
 function obSelfTest_() {
@@ -949,7 +968,8 @@ function obSelfTest_() {
     var stage = /^\s*f/i.test(String(vals[i][2] == null ? '' : vals[i][2])) ? 'final' : 'initial', t0 = Date.now(), res = '', ok = true;
     sh.getRange(i + 2, 4).setValue('running');
     try { SpreadsheetApp.flush(); } catch (eFl) {}
-    try { JF_HF_ = {}; JF_LOG_ = null; IW_RUN_.mi = {}; IW_RUN_.hours = {}; res = obDry_(po, stage); }
+    var tW = Date.now() - t0; t0 = Date.now();
+    try { JF_HF_ = {}; JF_LOG_ = null; IW_RUN_.mi = {}; IW_RUN_.hours = {}; poMemoOn_(); res = obDry_(po, stage) + '\n(marking this row "running" took ' + (Math.round(tW / 100) / 10) + ' s)'; }
     catch (e) { ok = false; res = 'FAILED: ' + String((e && e.stack) || (e && e.message) || e).slice(0, 2000); }
     sh.getRange(i + 2, 4, 1, 3).setValues([[(ok ? 'done ' : 'failed ') + iwNow_(), txt_(String(res).slice(0, 45000)), Math.round((Date.now() - t0) / 100) / 10]]);
     done++;

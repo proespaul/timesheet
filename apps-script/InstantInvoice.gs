@@ -100,12 +100,8 @@ function jfPay_() {
  * moves to) and the invoice numbers written against each job (a number another job holds is that job's invoice). */
 var JF_LOG_ = null;
 function jfLogRows_() {
-  var ss = SpreadsheetApp.openById(CONFIG.PO_SPREADSHEET_ID), sh = poTab_(ss, CONFIG.PO_SHEET_NAME);
-  if (!sh) return [];
-  var hdr = poHeader_(sh, 'po number'), headerRow = hdr ? hdr.row : CONFIG.PO_HEADER_ROWS, last = sh.getLastRow();
-  if (last <= headerRow) return [];
   var wide = Math.max(CONFIG.PO_NUMBER_COL, CONFIG.PO_QB_COL || 0);
-  return sh.getRange(headerRow + 1, 1, last - headerRow, wide).getValues().map(function (v) {
+  return poRows_(wide).map(function (v) {   // v173 - the build's one read of the PO Log
     var qb = CONFIG.PO_QB_COL ? String(v[CONFIG.PO_QB_COL - 1] == null ? '' : v[CONFIG.PO_QB_COL - 1]) : '';
     return { po: String(v[CONFIG.PO_NUMBER_COL - 1] || '').trim(), qb: qb.split(/[^A-Za-z0-9-]+/).filter(String) };
   }).filter(function (r) { return r.po; });
