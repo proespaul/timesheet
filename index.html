@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 203;   // v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+const APP_V = 204;   // v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
 // const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
@@ -5474,9 +5474,10 @@ async function invListSave(){
     if(r&&r.already){ toast('Not started: '+String(r.note||'another build is running').replace(/[.\s]+$/,'')+'.', 9000); btn.disabled=false; btn.textContent='🧾 Build initial draft'; return; }   // v175
     delete (S._fdQb||{})[fdKey(L.ref.po||'', L.ref.jobSite)];   // v175 - an invoice is on its way: ask again next time
     invList=null; closeSheet();
+    const svTxt=saved ? `Saved ${r.lines} part line(s)` : '⚠ The parts list itself was NOT saved (open it and tap Save)';   // v204
     toast((r&&r.fired
-      ? `Saved ${r.lines} part line(s) ($${Number(r.partsCost||0).toFixed(2)} at cost). ${r.officeWhy?'The office could not build this one itself ('+r.officeWhy+'), so Claude':'Claude'} started on it — the draft should be in QuickBooks in about 5–10 minutes.`
-      : `Saved ${r.lines} part line(s). Initial draft requested.` + (r&&r.note?' ('+r.note+')':''))+ilShelfMsg_(r), 9000);
+      ? `${svTxt} ($${Number(r.partsCost||0).toFixed(2)} at cost). ${r.officeWhy?'The office could not build this one itself ('+r.officeWhy+'), so Claude':'Claude'} started on it — the draft should be in QuickBooks in about 5–10 minutes.`
+      : `${svTxt}. Initial draft requested.` + (r&&r.note?' ('+r.note+')':''))+ilShelfMsg_(r), 10000);
   }catch(e){
     if (e && e.kind === 'network'){ const po=L.ref.po||'', job=L.ref.jobSite; invList=null; closeSheet(); setTimeout(()=>fdPeek(po, job), 20000);
       toast('The office was slow to answer, but the list is most likely saved and the draft built. Open the job in a minute: it says what happened. Look before building again.', 9000); return; }
