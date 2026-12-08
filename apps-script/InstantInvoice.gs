@@ -399,7 +399,9 @@ function jfAiNames_(names) {
 function jfKind_(raw, names) {
   var ai = (names || {})[raw], nm = ai ? ai.n : jfCustName_(raw);
   if ((ai && ai.k === 'tool') || jfIsTool_(raw)) return 'tool';
-  if (jfIsMisc_(raw) || jfIsMisc_(nm) || (ai && ai.k === 'misc' && !JF_NEVER_MISC_.test(nm))) return 'misc';
+  // v172 - the never-Misc list guards the word rules too, read on the cleaned name (a "screw cover pull box" went to Misc.
+  // for its "screw"; "Tapcon screws 100/box" is still Misc.: its packaging is not in the cleaned name)
+  if ((jfIsMisc_(raw) || jfIsMisc_(nm) || (ai && ai.k === 'misc')) && !JF_NEVER_MISC_.test(nm)) return 'misc';
   return 'part';
 }
 
@@ -424,15 +426,15 @@ function jfByLength_(uom, s) {
   var u = String(uom || '').trim();
   if (/^(m|ft|lf|feet|foot|metres?|meters?|rolls?|coils?|spools?)$/i.test(u)) return true;
   if (u) return false;                                              // counted (ea, pkg ...): the noun takes its plural
-  return /\b(cable|wire|conduit|teck|nmd90|nmwu|acwu|emt|loomex|romex)\b/i.test(s) && !JF_FITTING_.test(s);
+  return /\b(cable|wire|conduit|teck|teck90|nmd90|nmwu|acwu|acwu90|ac90|rwu90|rw90|t90|emt|loomex|romex)\b/i.test(s) && !JF_FITTING_.test(s);
 }
 function jfRank_(s) {
   s = String(s || '').replace(/\b\d+-(wire|pole|gang|way|conductor|phase)\b/gi, ' ');   // "3-pole 4-wire receptacle" is a device, not wire
   if (/\b(panel|load ?cent(re|er)|breaker|disconnect|meter|main|service|transformer)\b/i.test(s)) return 0;
   if (/\b(box|boxes|fitting|connector|coupling|ring|bushing|locknut|clamp|elbow|gland|hub|nipple|reducer|bracket|hanger)s?\b/i.test(s)) return 2;   // a cable connector is a fitting
-  if (/\b(cable|wire|conduit|teck|nmd90|nmwu|acwu|emt|pvc|loomex|romex)\b/i.test(s)) return 1;
+  if (/\b(cable|wire|conduit|teck|teck90|nmd90|nmwu|acwu|acwu90|ac90|rwu90|rw90|t90|emt|pvc|loomex|romex)\b/i.test(s)) return 1;
   if (/\b(receptacle|switch|gfci|dimmer|plug|plate|cover|outlet|timer|thermostat)\b/i.test(s)) return 3;
-  if (/\b(light|fixture|lamp|fan|heater|detector|alarm|pot|wafer|bulb)\b/i.test(s)) return 4;
+  if (/\b(lights?|fixtures?|lamps?|fans?|heaters?|detectors?|alarms?|pot|wafer|bulbs?|downlights?|luminaires?|troffers?|sconces?)\b/i.test(s)) return 4;
   return 3;
 }
 /* The one Materials line's words: item names only, plural when more than one, no counts or lengths, the
@@ -547,7 +549,7 @@ function jfCustomers_() {
     var got = r.Customer || [];
     got.forEach(function (x) { list.push({ id: String(x.Id), name: String(x.DisplayName || ''), company: String(x.CompanyName || ''),
       email: String((x.PrimaryEmailAddr && x.PrimaryEmailAddr.Address) || ''), phone: String((x.PrimaryPhone && x.PrimaryPhone.FreeFormNumber) || ''),
-      active: x.Active !== false, balance: Number(x.Balance) || 0, terms: String((x.SalesTermRef && x.SalesTermRef.value) || '') }); });
+      active: x.Active !== false, balance: Number(x.Balance) || 0, terms: String((x.SalesTermRef && x.SalesTermRef.value) || '') }); });   // (QuickBooks' query cannot list BillAddr: "Property BillAddr not found for Entity Customer")
     if (got.length < 1000) break; start += 1000;
   }
   try { CacheService.getScriptCache().put('jfCust', JSON.stringify(list), 300); } catch (e) {}
@@ -677,10 +679,10 @@ function jfCustomer_(J, answer, opt) {
   return { ask: 'Which QuickBooks customer should this invoice go to?', choices: choices };
 }
 
-function jfCreateCustomer_(J, nameIn) {
+function jfCreateCustomer_(J, nameIn, how) {   // v172 - how: which build made it (the initial draft too)
   // v158 - nameIn: the name Paul typed on Today ("Make it a new customer"); else the PO Log's
   var name = String(nameIn || J.contact || J.company || J.job).replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
-  var body = { DisplayName: name.slice(0, 100), Notes: 'Created from PO ' + J.po + ' by the timesheet app (invoice on the spot)' + (nameIn ? ', named by Paul' : '') + '.' };
+  var body = { DisplayName: name.slice(0, 100), Notes: 'Created from PO ' + J.po + ' by the timesheet app (' + (how || 'invoice on the spot') + ')' + (nameIn ? ', named by Paul' : '') + '.' };
   if (!nameIn && J.company && jfNorm_(J.company) !== jfNorm_(name)) body.CompanyName = J.company.replace(/\s*\([^)]*\)\s*/g, ' ').trim().slice(0, 100);
   if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(J.email)) body.PrimaryEmailAddr = { Address: J.email };
   if (J.phone) body.PrimaryPhone = { FreeFormNumber: J.phone.slice(0, 30) };
@@ -706,8 +708,12 @@ function jfWhose_(inv, J, custId, claimed) {
 }
 function jfSameJob_(inv, J, custId) { return jfWhose_(inv, J, custId, jfLog_().claimed).mine; }
 
-function jfNumber_(J, custId) {
-  var want = String(J.po || '').replace(/\D/g, '').slice(-3), why = '';
+/* v172 - opt.skipVoid: a voided invoice still holds its number, but it is no job's invoice any more (the office's initial
+ * draft builds a new one past it); opt.also: invoice numbers to look up in the same read (the PO Log's own) -> .also[number]. */
+function jfNumber_(J, custId, opt) {
+  opt = opt || {};
+  var want = String(J.po || '').replace(/\D/g, '').slice(-3), why = '', also = {}, alsoWant = {};
+  (opt.also || []).forEach(function (d) { alsoWant[String(d).trim()] = 1; });
   // Every invoice is read once - v158: always, not only when the number is taken (audit 2: with the job's own number
   // free, an invoice already made for it under another number - by hand, a milestone, an earlier tap whose answer never
   // came back - was never looked for, and a second one was built). Its memo or note naming the job is the evidence.
@@ -716,26 +722,30 @@ function jfNumber_(J, custId) {
   // R26220 read "already invoiced #213" and wrote 213 on its PO Log row) is only a question for Paul (weak) - nothing written.
   var max = 0, start = 1, re = J.po ? jfPoRe_(J.po) : null, reJob = J.po ? jfJobRe_(J.po) : null, earlier = null, weak = null, hit = [];
   for (var page = 0; page < 10; page++) {
-    var got = (qboQuery_('select Id, DocNumber, CustomerRef, TxnDate, CustomerMemo, PrivateNote from Invoice startposition ' + start + ' maxresults 1000').Invoice || []);
+    var got = (qboQuery_('select Id, DocNumber, CustomerRef, TxnDate, CustomerMemo, PrivateNote, TotalAmt from Invoice startposition ' + start + ' maxresults 1000').Invoice || []);
     got.forEach(function (i) {
       var d = String(i.DocNumber || '').trim(), cm = String((i.CustomerMemo && i.CustomerMemo.value) || ''), pn = String(i.PrivateNote || '');
       if (/^\d{3}$/.test(d) && Number(d) > max) max = Number(d);     // ordinary numbers only: one old "2301" made it 2302
+      if (opt.skipVoid && jfVoided_(i)) { if (want && d === want) hit.push(i); return; }   // v172 - holds its number, is nobody's invoice
+      if (alsoWant[d] && !also[d]) also[d] = i;
       if (reJob && !earlier && (reJob.test(cm) || reJob.test(pn))) earlier = i;
       else if (re && !weak && re.test(cm + ' ' + pn)) weak = i;
       if (want && d === want) hit.push(i);
     });
     if (got.length < 1000) break; start += 1000;
   }
-  if (earlier) return { existing: earlier };
-  if (want && !hit.length) return { doc: want, weak: weak };
+  if (earlier) return { existing: earlier, also: also };
+  if (want && !hit.length) return { doc: want, weak: weak, also: also };
   // The number is taken. Whose it is, and where a moved one goes, need the PO Log: not read, no guess (v158).
   var LOG = jfLog_();
   if (LOG.err) return { fail: 'The PO Log could not be read just now, so the next free invoice number could not be worked out. Try again in a minute.' };
-  for (var h = 0; h < hit.length; h++) { var w = jfWhose_(hit[h], J, custId, LOG.claimed); if (w.mine) return { existing: hit[h] }; if (!why) why = w.why; }
+  for (var h = 0; h < hit.length; h++) {
+    if (opt.skipVoid && jfVoided_(hit[h])) { if (!why) why = 'invoice ' + want + ' was voided and still holds the number'; continue; }   // v172
+    var w = jfWhose_(hit[h], J, custId, LOG.claimed); if (w.mine) return { existing: hit[h], also: also }; if (!why) why = w.why; }
   // past the highest invoice AND the highest job on the PO Log, so a waiting job's own number is never taken (and a new
   // job's number skips it - Code.gs poSeqFree_, v158)
   var n = Math.max(max, LOG.maxSeq) + 1;
-  return { doc: n < 1000 ? ('00' + n).slice(-3) : String(n), drifted: want, why: want ? (why || 'invoice ' + want + ' is taken') : 'the job number has no digits', weak: weak };
+  return { doc: n < 1000 ? ('00' + n).slice(-3) : String(n), drifted: want, why: want ? (why || 'invoice ' + want + ' is taken') : 'the job number has no digits', weak: weak, also: also };
 }
 
 

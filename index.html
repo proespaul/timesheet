@@ -553,7 +553,8 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
+const APP_V = 202;   // v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+// const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
 /* ============================================================================
@@ -3127,10 +3128,10 @@ function todayRows(){
   items.filter(i=>i.kind==='bill').forEach(i=>{ const k=reg(i);
     const mj=moneyJob_(i.po);      // v112 - what it comes to at your rates
     rows.push({c:'b', k:'Ready to bill?', t:`${i.po} ${i.name}`,
-      s:`${i.ask?'❓ Claude asked you something — answer it on the job · ':''}${(Number(i.hours)+Number(i.pending||0)).toFixed(1)} h${mj&&mj.worth?' · ~'+fm$(mj.worth)+' at your rates':''} · last on site ${tdShort(i.last)} · ${i.calOk?'nothing booked':'calendar not checked'}`, on:`openTodayBill('${k}')`}); });   // v201 - ask
+      s:`${i.ask?'❓ The build stopped on a question — answer it on the job · ':''}${(Number(i.hours)+Number(i.pending||0)).toFixed(1)} h${mj&&mj.worth?' · ~'+fm$(mj.worth)+' at your rates':''} · last on site ${tdShort(i.last)} · ${i.calOk?'nothing booked':'calendar not checked'}`, on:`openTodayBill('${k}')`}); });   // v201 - ask
   items.filter(i=>i.kind==='draft').forEach(i=>{ const k=reg(i);
     const sp=fdSpot_(i.final);   // v184 - built on the spot by the crew
-    rows.push({c:'b', k:'Finish the invoice', t:`${i.po} ${i.name}`, s:i.ask?`❓ Claude asked you something — answer it on the job · invoice #${i.qb}`:sp&&i.final.gone?`🏁 #${i.final.inv||i.qb} built on the spot was ${i.final.gone} in QuickBooks · build a new one`   // v195 (audit 5)
+    rows.push({c:'b', k:'Finish the invoice', t:`${i.po} ${i.name}`, s:i.ask?`❓ The build stopped on a question — answer it on the job · invoice #${i.qb}`:sp&&i.final.gone?`🏁 #${i.final.inv||i.qb} built on the spot was ${i.final.gone} in QuickBooks · build a new one`   // v195 (audit 5)
       :sp?`🏁 #${i.final.inv||i.qb} built on the spot${sp[0].replace(/^Built on the spot/,'')}${sp.length>1?' · ⚠ '+(sp.length-1)+' to check':''} · send it from QuickBooks`:i.final?`Final draft #${i.final.inv||i.qb} is built · send it from QuickBooks`:`Invoice #${i.qb} is in QuickBooks · the job is still In progress`, on:`openTodayDraft('${k}')`}); });
   items.filter(i=>i.kind==='book').forEach(i=>{ const k=reg(i);
     rows.push({c:'g', k:'Not booked', t:`${i.po} ${i.name}`, s:i.start?`Start date ${tdShort(i.start)} · no hours yet`:'In progress with no start date and no hours', on:`openTodayBook('${k}')`}); });
@@ -4172,7 +4173,7 @@ function openJobDetail(k){
       <button style="width:100%;margin-top:4px" onclick="openInvoiceList('${pk}')">🧾 Build Initial Draft</button>
       <button class="secondary" style="width:100%;margin-top:6px" data-fd="${esc(fdKey(j.po||'',j.name))}" onclick="reqInvoice('${pk}','final',this)">✅ Build Final Draft</button>
       <p class="small" data-fdnote="${esc(fdKey(j.po||'',j.name))}" style="margin:6px 0 0;color:var(--accent2)"></p>
-      <p class="small muted" style="margin:6px 0 0">Initial: you confirm the quantity of each part first, then Claude bills that list at cost and adds the hours. Final rolls them up and applies the markup. No initial draft yet? Build Final Draft skips it: you confirm the parts and Claude builds the invoice straight to final. Neither is ever sent to the customer, and neither changes the job's status: it reads Invoiced once the invoice has been sent, Closed once it is paid.</p>`:''}
+      <p class="small muted" style="margin:6px 0 0">Initial: you confirm the quantity of each part first, then that list is billed at cost with the approved hours, in a few seconds. Final rolls the parts up and applies the markup. No initial draft yet? Build Final Draft skips it: you confirm the parts and the invoice is built straight to final. Neither is ever sent to the customer, and neither changes the job's status: it reads Invoiced once the invoice has been sent, Closed once it is paid.</p>`:''}
     ${j.po?miQuickBox(pk):''}
     <button class="secondary" style="width:100%;margin-top:${S.me&&S.me.role==='admin'?'6':'10'}px" onclick="openJobAll('${pk}')">📋 Job details</button>
     <button class="secondary" style="width:100%;margin-top:6px" onclick="closeSheet()">Close</button>`);
@@ -4590,6 +4591,110 @@ function fdWords(st){
   return null;
 }
 function fdBtn(key){ return document.querySelector('button[data-fd="'+key+'"]'); }
+/* v202 - THE OFFICE BUILDS THE DRAFTS ITSELF, IN THE SAME TAP (Paul, 7 Dec: "you can build the final draft in a matter of
+   like 10 to 15 seconds ... I want the same thing on the timesheet app"; office script v172). invoiceRequest and
+   invoiceMaterialsSave now come back with the build's own answer (status, in finalStatus' shape): no watching, no waiting.
+   fdFinish_ says it under the job's button exactly as a watched build's answer was said; after a build from the parts list,
+   invDoneSheet_ shows what was built and the next step. When the office could not build it itself, Claude is started as
+   before and the old messages still apply (with the reason, officeWhy). */
+function fdFinish_(key, po, jobSite, words, st){
+  // the result sheet of an initial draft, and its own Build final draft button has just answered: the whole sheet
+  // becomes the final's (it said "Initial draft ... every part at cost" above a final draft otherwise)
+  const dn=S._invDone;
+  if(dn && dn.key===key && !dn.fin && words.ok && st && (st.state==='built'||st.state==='already') && document.querySelector('[data-fdhead="'+key+'"]'))
+    return invDoneSheet_(dn.ref, st, {qbId:(st.result&&st.result.qbId)||dn.qbId||'', secs:st._secs||0});
+  const b=fdBtn(key); if(b){ b.textContent=words.btn; b.disabled=!!words.ok; }
+  const n=fdNoteEl(key); if(n) fdNoteSet_(key, words.msg, st);   // v180 - with the place to answer it
+  if(n && st && st.check) fdCheckSet_(key, st.check, po, jobSite);   // v201 - ready to send?
+  if(words.ok && st && st.result && st.result.invoiceNo) fdQbSet_(key, st.result.invoiceNo);   // v175 - the job has its invoice now
+  const state=st&&st.state;
+  // The whole answer is under the button when the sheet is still open; a short pop-up then, so it
+  // does not cover it. With the sheet closed the pop-up is the only place to say it, so it says it all.
+  if(n) toast(words.ok ? ((state==='already'?'Already a final draft ✓':state==='initialBuilt'?'Initial draft is in QuickBooks ✓':'Final draft built ✓')+(words.issue?' — but one thing was not done, see under the button':''))
+                       : 'Not built — see under the button', words.issue?9000:5000);
+  else toast(words.msg, words.ok?10000:12000);
+  // v148 - a built final draft is still a draft: the job stays In progress and stays on "Finish the
+  // invoice", which now says it is ready to send (the office marks nothing Invoiced until it is sent).
+  if(words.ok && (state==='built'||state==='already') && S.today && S.today.items){
+    const r=(st&&st.result)||{}; let hit=false;
+    S.today.items.forEach(i=>{ if(i.kind==='draft' && fdKey(i.po,i.name)===key){ i.final={at:r.reportedAt||'', inv:r.invoiceNo||i.qb, total:r.total}; hit=true; } });
+    if(hit){ try{ DB.setCache('today', S.today); }catch(e){} if(S.tab==='today' && !S._sheet) render(); }
+  }
+}
+/* the build's notes, one to a line */
+function invNotes_(note){ return String(note||'').trim().replace(/([.!])\s+(?=[A-Z0-9"“])/g,'$1\n').split('\n').map(x=>x.trim()).filter(Boolean); }
+/* Today's own list, until it is read again: a job that has just got its invoice moves from Ready to bill to Finish the invoice */
+function invTodayMove_(ref, inv){
+  try{ const key=fdKey(ref.po||'', ref.jobSite); let hit=false;
+    ((S.today&&S.today.items)||[]).forEach(i=>{ if(fdKey(i.po,i.name)!==key) return;
+      if(i.kind==='bill'){ i.kind='draft'; i.qb=String(inv||''); delete i.ask; hit=true; } else if(i.kind==='draft'){ if(inv) i.qb=String(inv); delete i.ask; hit=true; } });
+    if(hit) DB.setCache('today', S.today);
+  }catch(e){}
+  setTimeout(()=>{ try{ loadToday(); }catch(e){} }, 1500);
+}
+/* What the parts list's Build button made, and what comes next. st: the office's answer; r: the whole reply. */
+function invDoneSheet_(ref, st, r){
+  const res=st.result||{}, inv=String(res.invoiceNo||st.qb||''), key=fdKey(ref.po||'', ref.jobSite), state=st.state;
+  const pk=reg({jobSite:ref.jobSite, po:ref.po||'', qb:inv}), notes=invNotes_(res.note), secs=r&&r.secs?Number(r.secs):0;
+  const fin=state==='built'||state==='already', init=state==='initialBuilt', words=fdWords(st)||{msg:''};
+  const tot=res.total!=null?fd$(res.total)+' with GST':'';
+  const head = fin ? (state==='built'?`✅ Final draft #${esc(inv)} is ready`:`✅ Invoice #${esc(inv)} was already a final draft`)
+             : init ? (r&&r.exists?`This job already has invoice #${esc(inv)} in QuickBooks`:`✅ Initial draft #${esc(inv)} is in QuickBooks`)
+             : `⚠ The final draft was not built`;
+  const sub = fin ? [tot, Number(res.partsCost)>0&&res.markupPct!=null&&res.materials!=null?`parts ${fd$(res.partsCost)} + ${res.markupPct}% = ${fd$(res.materials)}`:'', 'not sent'].filter(Boolean).join(' · ')
+            : init ? [tot, r&&r.exists?'nothing new was built':'every part at cost', 'not sent'].filter(Boolean).join(' · ')
+            : (inv?`Invoice #${esc(inv)} is in QuickBooks as the initial draft, at cost.`:'');
+  S._navStack=[]; S._navCur=null; S._navPending=null;   // nothing to go back to: the card it came from is out of date now
+  S._invDone={key:key, ref:{jobSite:ref.jobSite, po:ref.po||''}, qbId:String((r&&r.qbId)||''), fin:fin};
+  sheet(`<h2>${esc(ref.jobSite)}</h2>
+    <p class="small muted" style="margin-top:-4px">${ref.po?esc(ref.po)+' · ':''}${inv?'invoice #'+esc(inv)+' in QuickBooks':'no invoice yet'}${secs&&!(r&&r.exists)?' · built in '+esc(String(secs))+' s':''}</p>
+    <div class="jm-q" data-fdhead="${esc(key)}" style="margin:4px 0 8px;${fin||init?'border-color:#86efac;background:#f0fdf4;color:#14532d':''}"><b>${head}</b>${sub?`<div class="small">${sub}</div>`:''}</div>
+    ${!fin&&!init?`<p class="small">${esc(String(res.note||'').replace(/[.\s]+$/,''))}.</p>`
+      : notes.length?`<div class="card" style="margin:8px 0;padding:10px 12px"><div class="small muted" style="font-weight:800;letter-spacing:.04em">GOOD TO KNOW</div>
+        ${notes.map(x=>`<div class="small" style="margin-top:4px">${/^(check|not finished)/i.test(x)?'⚠️':'•'} ${esc(x)}</div>`).join('')}</div>`:''}
+    ${res.closeIssue&&res.closeNote?`<p class="small" style="color:var(--bad)">⚠ ${esc(res.closeNote)}</p>`:''}
+    ${fin?`<p class="small">Read it once in QuickBooks, then send it from there when you are ready. The job turns <b>Invoiced</b> once it has gone out.</p>`
+      : `<p class="small">${init?'Check it in QuickBooks and correct anything that is off: parts, quantities, hours, wording. When it is right, build the final draft: the parts become one Materials line with the markup.':'Fix what it says, then build the final draft.'}</p>
+         <button style="width:100%;margin-top:6px" data-fd="${esc(key)}" onclick="reqInvoice('${pk}','final',this)">✅ Build final draft</button>`}
+    <p class="small muted" data-fdnote="${esc(key)}" style="margin:6px 0 0"></p>
+    ${r&&String(r.qbId||'').replace(/\D/g,'')?`<button class="secondary" style="width:100%;margin-top:6px" onclick="window.open('https://qbo.intuit.com/app/invoice?txnId=${String(r.qbId).replace(/\D/g,'')}','_blank')">Open #${esc(inv)} in QuickBooks ↗</button>`:''}
+    <button class="secondary" style="width:100%;margin-top:6px" onclick="openJobAll('${pk}')">📋 Job details</button>
+    <button class="ghost" style="width:100%;margin-top:2px" onclick="closeSheet()">Done</button>`);
+  if(st.check) fdCheckSet_(key, st.check, ref.po||'', ref.jobSite);
+  if(inv) fdQbSet_(key, inv);
+  invTodayMove_(ref, inv);
+  if(fin && S.today && S.today.items){ S.today.items.forEach(i=>{ if(i.kind==='draft' && fdKey(i.po,i.name)===key) i.final={at:res.reportedAt||'', inv:inv||i.qb, total:res.total}; }); try{ DB.setCache('today', S.today); }catch(e){} }
+  toast(fin?(state==='built'?'Final draft built ✓':'Already a final draft ✓'):init?(r&&r.exists?'This job already has its invoice':'Initial draft is in QuickBooks ✓'):'The final draft was not built — see why', 5000);
+}
+/* The office stopped before building anything, on something that is fixed on the list itself (a part with no cost, a rate
+   not set, nothing to bill): said above the Build button; the list stays open and is saved. */
+function invStopCard_(st){
+  const old=document.getElementById('ilAsk'); if(old) old.remove();
+  const go=document.getElementById('ilGo'), msg=String((st&&st.result&&st.result.note)||'It was not built.');
+  if(!go) return toast(msg, 12000);
+  go.insertAdjacentHTML('beforebegin', `<div class="card" id="ilAsk" style="margin:10px 0 0;padding:10px 12px;border-color:var(--bad)">
+    <div style="font-weight:700">⚠ Not built yet</div>
+    <div class="small" style="margin-top:2px">${esc(msg)}</div>
+    <div class="small muted" style="margin-top:4px">Your list is saved. Nothing was put in QuickBooks.</div></div>`);
+  const box=document.getElementById('ilAsk'); if(box && box.scrollIntoView) box.scrollIntoView({behavior:'smooth', block:'center'});
+  toast('Not built — the reason is above the button.', 5000);
+}
+/* v202 - Fast drafts, on the QuickBooks card: the office builds the drafts itself (on), or each tap starts Claude (off) */
+function obFastHtml_(r){
+  if(r.fast===undefined) return '';
+  const on=!!r.fast;
+  return `<div class="card" style="margin:8px 0">
+      <h3 style="margin-top:0">⚡ Fast drafts</h3>
+      <p class="small muted">When it's on, Build Initial Draft and Build Final Draft are built by the office itself, straight in QuickBooks, in a few seconds, by the same rules as before. Nothing is ever sent to the customer. When it's off, each tap starts Claude instead: about a minute for a final draft, five to ten for an initial one. If the office ever cannot build one, it starts Claude by itself and says so.</p>
+      <label class="row" style="gap:10px;align-items:center;margin-top:8px"><input id="obFast" type="checkbox" style="width:auto" ${on?'checked':''} onchange="obFastSave_(this)"> <span><b>Switched ${on?'on':'off'}</b></span></label>
+    </div>`;
+}
+async function obFastSave_(box){
+  const on=!!box.checked; box.disabled=true;
+  try{ const r=await api('officeBuildSet',{on},{timeout:30000});
+    qboPaint(Object.assign({}, S._qbo||{}, {fast:!!r.fast}), r.fast?'✅ Fast drafts are on: the office builds each draft in seconds.':'Fast drafts are off: Claude builds each draft, as before.'); }
+  catch(e){ toast(e.message, 6000); box.checked=!on; box.disabled=false; }
+}
 /* v201 - READY TO SEND? (audit 7, fix 4; Paul, 7 Dec: "make sure they never happen again. for any future invoices"). The
    office reads each invoice in QuickBooks whenever it changes and checks it: the markup on once, labour against the hours on
    file, the date, the customer message, the memo, the day of work on the lines. Shown under the job's invoice button, with
@@ -4652,7 +4757,7 @@ function fdAskHtml_(key){
   const a=FD_ASK[key]; if(!a) return '';
   const ch=fdChoices_(a.q);
   return `<div class="card" data-fdask="${esc(key)}" style="margin:8px 0 0;padding:10px 12px;border-color:var(--accent2)">
-    <div class="small" style="font-weight:700">Answer it here — Claude gets your answer with the next build</div>
+    <div class="small" style="font-weight:700">Answer it here — your answer goes with the next build</div>
     ${ch.map((c,i)=>`<button class="secondary" style="width:100%;margin-top:6px" onclick="fdAnswer_('${esc(key)}',${i})">${esc(fdChoiceTxt_(a,c))}</button>`).join('')}
     <input id="fdAns_${esc(key)}" placeholder="${ch.length?'Or type your answer':'Type your answer'}" value="${esc(a.answer||'')}" autocomplete="off" style="margin-top:8px">
     <button style="width:100%;margin-top:6px" onclick="fdAnswer_('${esc(key)}',-1)">Send my answer and build again</button>
@@ -4718,7 +4823,7 @@ async function fdAnswer_(key, i){
   catch(e){ toast((e&&e.message)||'Your answer could not be saved — try again.', 6000); if(box) box.innerHTML=keep; return; }
   a.answer=ans;
   if(box) box.remove();
-  const n=fdNoteEl(key); if(n) n.textContent='Your answer: “'+ans+'”. It goes to Claude with the next build.';
+  const n=fdNoteEl(key); if(n) n.textContent='Your answer: “'+ans+'”. It goes with the next build.';
   toast('Answer saved — building again.', 4000);
   if(a.from==='initial'){ openInvoiceList(reg({po:a.po, jobSite:a.jobSite})); return; }   // Build Initial Draft, as it was started
   const b=fdBtn(key);
@@ -4742,22 +4847,7 @@ function fdWatch(po, jobSite, t0, opt){
   const done=(words, st)=>{
     if(FD_WATCH[key]!==w) return;
     clearTimeout(w.timer); delete FD_WATCH[key];
-    const b=fdBtn(key); if(b){ b.textContent=words.btn; b.disabled=!!words.ok; }
-    const n=fdNoteEl(key); if(n) fdNoteSet_(key, words.msg, st);   // v180 - with the place to answer it
-    if(n && st && st.check) fdCheckSet_(key, st.check, po, jobSite);   // v201 - ready to send?
-    if(words.ok && st && st.result && st.result.invoiceNo) fdQbSet_(key, st.result.invoiceNo);   // v175 - the job has its invoice now
-    // The whole answer is under the button when the sheet is still open; a short pop-up then, so it
-    // does not cover it. With the sheet closed the pop-up is the only place to say it, so it says it all.
-    if(n) toast(words.ok ? ((st&&st.state==='already'?'Already a final draft ✓':'Final draft built ✓')+(words.issue?' — but one thing was not done, see under the button':''))
-                         : 'Final draft NOT built — see under the button', words.issue?9000:5000);
-    else toast(words.msg, words.ok?10000:12000);
-    // v148 - a built final draft is still a draft: the job stays In progress and stays on "Finish the
-    // invoice", which now says it is ready to send (the office marks nothing Invoiced until it is sent).
-    if(words.ok && S.today && S.today.items){
-      const r=(st&&st.result)||{}; let hit=false;
-      S.today.items.forEach(i=>{ if(i.kind==='draft' && fdKey(i.po,i.name)===key){ i.final={at:r.reportedAt||'', inv:r.invoiceNo||i.qb, total:r.total}; hit=true; } });
-      if(hit){ try{ DB.setCache('today', S.today); }catch(e){} if(S.tab==='today' && !S._sheet) render(); }
-    }
+    fdFinish_(key, po, jobSite, words, st);   // v202 - the same words whether it was watched or answered in the tap
   };
   const tick=async()=>{
     if(FD_WATCH[key]!==w) return;
@@ -4839,7 +4929,7 @@ async function reqInvoice(pk,stage,btn){
   if(stage==='final' && !confirm('Final draft rewrites the invoice in QuickBooks: the itemised '
       +'part lines are replaced by one Materials line with the markup applied.\n\n'
       +'Have you finished correcting it in QuickBooks?')) return;
-  btn.disabled=true; btn.textContent=stage==='final'?'Starting Claude…':'Sending…';   // v146 - the final draft's start can take 5-25 s; say what it is doing
+  btn.disabled=true; btn.textContent=stage==='final'?'⚡ Building it…':'Sending…';   // v202 - the office builds it in this same tap, usually in under 15 s
   try{
     // v53 — the script now emails the request AND starts Claude; on a cold start that can take
     // longer than the default wait, so give it 90 s instead of calling a sent request a failure.
@@ -4853,17 +4943,25 @@ async function reqInvoice(pk,stage,btn){
     // v195 - built on the spot, then voided or deleted in QuickBooks: nothing for a final draft alone to finish (audit 5)
     // v201 - the office read the invoice before starting Claude (audit 7, fix 6): finished by hand, sent, paid, or half marked up
     if(r && r.refused && r.guard){
-      const fk=fdKey(ref.po||'', ref.jobSite), hand=r.guard==='hand', done=hand||r.guard==='sent'||r.guard==='paid';
+      const fk=fdKey(ref.po||'', ref.jobSite), hand=r.guard==='hand', isFin=r.guard==='final', done=hand||isFin||r.guard==='sent'||r.guard==='paid';   // v202 - final: it simply is the final draft already
       btn.setAttribute('data-fd', fk);
-      btn.textContent=hand?'✅ Already final — finished by hand':r.guard==='sent'?'✓ Already sent':r.guard==='paid'?'✓ Already paid':'⚠ Not built — see below';
+      btn.textContent=hand?'✅ Already final — finished by hand':isFin?'✅ Already the final draft':r.guard==='sent'?'✓ Already sent':r.guard==='paid'?'✓ Already paid':'⚠ Not built — see below';
       btn.disabled=done;
       const msg=String(r.note||'It was not started').replace(/[.\s]+$/,'')+'.', fn=fdNoteEl(fk);
       if(fn) fn.textContent=msg;
       toast(msg, 9000);
-      if(hand || r.guard==='sent') setTimeout(()=>fdPeek(ref.po||'', ref.jobSite), 300);
+      if(hand || isFin || r.guard==='sent') setTimeout(()=>fdPeek(ref.po||'', ref.jobSite), 300);
       return;
     }
     if(r && r.refused && r.gone){ btn.textContent='Nothing to finish — build a new one'; btn.disabled=true; toast((r.note||'There is no draft to finish')+'.', 9000); return; }
+    // v202 - the office built it (or said why not) in this same tap: its answer goes under the button at once
+    if(r && r.status){
+      const fk=fdKey(ref.po||'', ref.jobSite), words=fdWords(r.status);
+      btn.setAttribute('data-fd', fk);
+      if(FD_WATCH[fk]){ clearTimeout(FD_WATCH[fk].timer); delete FD_WATCH[fk]; }
+      if(words){ r.status._secs=Number(r.secs)||0; if(r.qbId && r.status.result && !r.status.result.qbId) r.status.result.qbId=r.qbId;
+        fdFinish_(fk, ref.po||'', ref.jobSite, words, r.status); return; }
+    }
     // v144 - Build Final Draft starts Claude too (its own routine, script v117). Say plainly when it
     // did NOT start: until v144 this said "requested" while nothing ever built it, and invoice 195
     // was tapped three times before anyone found nothing had reached QuickBooks.
@@ -4876,7 +4974,7 @@ async function reqInvoice(pk,stage,btn){
         btn.textContent='⚡ Claude is building it…';
         fdWatch(ref.po||'', ref.jobSite);
         // Said under the button, not in a pop-up: the pop-up sat on top of the very button that reports.
-        const say = ok ? 'Usually about a minute. You can close this — a message comes up when it is done.'
+        const say = ok ? (r.officeWhy?'The office could not build this one itself ('+r.officeWhy+'), so Claude is on it. ':'')+'Usually about a minute. You can close this — a message comes up when it is done.'
                        : 'Claude was already on this one'+(r.startedAt?' (started '+r.startedAt+')':'')+'. A message comes up when it is done.';
         const fn=fdNoteEl(fk);
         if(fn) fn.textContent=say; else toast(ok?'Final draft started — usually about a minute.':say, 5000);
@@ -4964,6 +5062,10 @@ async function openInvoiceList(pk, skip){
     invList={ref, items, savedAt: saved&&saved.found?saved.savedAt:'', dups:(m.dups||[]).length, used:m.used||[], skip:!!skip, chk};
     invList.snap=invSnap_(invList);
     renderInvoiceList();
+    // v202 - while he checks the list the office gets everything ready for the tap (its QuickBooks sign-in, the customers, each
+    // part's wording) and says what the hour sheet says about this job. Quiet: an office before v172 just says it does not know it.
+    { const L0=invList; apiBg('invoiceWarm',{po:ref.po||'', jobSite:ref.jobSite, items:items.filter(it=>it.qty>0||it.bought!=null).map(it=>({sku:it.sku||'', desc:it.desc||''}))})
+        .then(w=>{ if(w && invList===L0){ L0.warm=w; invHoursPaint_(); } }).catch(()=>{}); }
   }catch(e){ toast(e.message); if(S._sheet===mine) closeSheet(); }
 }
 function invListRead(){
@@ -4977,11 +5079,18 @@ function invListRead(){
     const m=document.getElementById('ilm'+i); if(m) it.uom=m.value.trim();   // v138 - unit of measure, editable
   });
 }
+/* v202 - a line's cost in whole cents, half a cent up, the way QuickBooks and the office work it out (10.5 m x $17.31 is
+   $181.76; plain arithmetic on the phone said $181.75) */
+function ilLineC_(qty, unit){
+  const q=Math.round((Number(qty)||0)*1000), u=Math.round((Number(unit)||0)*10000), p=q*u;
+  if(!isFinite(p) || Math.abs(p)>9e15 || p<0) return Math.round((Number(qty)||0)*(Number(unit)||0)*100);
+  const c=Math.floor(p/100000); return p-c*100000>=50000 ? c+1 : c;
+}
 function invListTotals(){
   invListRead(); let t=0, n=0;
-  invList.items.forEach(it=>{ if(it.qty>0&&it.desc){ n++; if(it.unit!=null) t+=it.unit*it.qty; } });
-  const el=document.getElementById('ilTot'); if(el) el.textContent=`${n} part line${n===1?'':'s'} · $${t.toFixed(2)} at cost`;
-  invList.items.forEach((it,i)=>{ const c=document.getElementById('ilc'+i); if(c) c.textContent=it.unit!=null?'$'+(it.unit*it.qty).toFixed(2):'—'; });
+  invList.items.forEach(it=>{ if(it.qty>0&&it.desc){ n++; if(it.unit!=null) t+=ilLineC_(it.qty,it.unit); } });
+  const el=document.getElementById('ilTot'); if(el) el.textContent=`${n} part line${n===1?'':'s'} · $${(t/100).toFixed(2)} at cost`;
+  invList.items.forEach((it,i)=>{ const c=document.getElementById('ilc'+i); if(c) c.textContent=it.unit!=null?'$'+(ilLineC_(it.qty,it.unit)/100).toFixed(2):'—'; });
   invList.items.forEach((it,i)=>{ const pp=document.getElementById('ilp'+i); if(pp) pp.textContent='@ '+(it.unit!=null?'$'+it.unit.toFixed(2)+(it.uom?' / '+it.uom:''):'no cost'); });
 }
 function renderInvoiceList(){
@@ -5007,9 +5116,9 @@ function renderInvoiceList(){
   const fk=fdKey(L.ref.po||'', L.ref.jobSite), canSkip=!L.skip && fdQbGet_(fk)==='';
   sheet(`<h2 style="margin-bottom:2px">${esc(L.ref.jobSite)} — parts to bill</h2>
     ${L.skip?`<div class="jm-q" style="margin:4px 0 8px;border-color:#86efac;background:#f0fdf4;color:#14532d"><b>⚡ Straight to the final draft — no initial draft</b>
-      <div class="small">Set the parts, then tap Build final draft now. Claude builds the invoice from this list and the approved hours, then rolls the parts into one Materials line with the markup. You don't get the at-cost draft to check first. Nothing is sent to the customer.</div></div>
+      <div class="small">Set the parts, then tap Build final draft now. The invoice is built from this list and the approved hours, then the parts are rolled into one Materials line with the markup. You don't get the at-cost draft to check first. Nothing is sent to the customer.</div></div>
       <div id="ilWarn">${invSkipWarnHtml_(L)}</div>`:''}
-    <p class="small muted" style="margin-top:0">${L.ref.po?('PO '+esc(L.ref.po)+' · '):''}Set how many of each part to put on the invoice. 0 = leave it off. ${L.skip?'Claude bills exactly this list, with the markup, and adds the hours.':'Claude bills exactly this list at cost, then adds the hours.'}${L.savedAt?' <b>Pre-filled from your last save.</b>':''}</p>
+    <p class="small muted" style="margin-top:0">${L.ref.po?('PO '+esc(L.ref.po)+' · '):''}Set how many of each part to put on the invoice. 0 = leave it off. ${L.skip?'The invoice bills exactly this list, with the markup, and the approved hours.':'The draft bills exactly this list at cost, and the approved hours.'}${L.savedAt?' <b>Pre-filled from your last save.</b>':''}</p>
     ${L.dups?`<div class="jm-q" style="margin:4px 0 10px"><b>⚠ ${L.dups===1?'A part may be':L.dups+' parts may be'} on two receipts for one purchase.</b>
       <div class="small">The quantity below counts both copies until it is answered.</div>
       <button class="secondary" style="width:100%;margin-top:8px" onclick="invToJob()">Answer it in Job details</button></div>`:''}
@@ -5081,8 +5190,8 @@ function invHoursTotTxt_(L){ const c=L&&L.chk; if(!c) return '…'; if(c.failed|
 function invHoursHtml_(L){
   const c=L&&L.chk;
   if(!c) return `<p class="small muted" style="margin:0"><span class="spin"></span> Getting the hours on file…</p>`;
-  if(c.failed||(!c.entries&&c.entriesError)) return `<p class="small muted" style="margin:0">The hours on this job could not be read just now. Claude still bills the approved hours on file.</p>`;
-  if(!c.entries) return `<p class="small muted" style="margin:0">Claude bills the approved hours on file for this job.</p>`;   // an office older than v145
+  if(c.failed||(!c.entries&&c.entriesError)) return `<p class="small muted" style="margin:0">The hours on this job could not be read just now. The draft still bills the approved hours on file.</p>`;
+  if(!c.entries) return `<p class="small muted" style="margin:0">The draft bills the approved hours on file for this job.</p>`;   // an office older than v145
   const rows=c.entries, me=lc(S.me&&S.me.email), ap=canApprove();
   if(!rows.length) return `<p class="small muted" style="margin:0">No hours on file for this job yet.</p>`;
   const by={}, order=[];
@@ -5111,7 +5220,9 @@ function invHoursHtml_(L){
       ${show.map(i=>line(rows[i],i)).join('')}
       ${g.list.length>show.length?`<a href="#" class="small" style="color:var(--accent2)" onclick="invHoursMore_('${esc(k)}');return false">Show all ${g.list.length} shifts</a>`:''}
     </div>`; }).join('');
-  return html+`<p class="small muted" style="margin:4px 0 0">Claude bills the approved hours${order.some(k=>/harder|elijah/i.test(by[k].name))?' (and reads Elijah’s hour sheet as well)':''}. ${ap?'Tap a shift to fix it.':''}</p>`;
+  // v202 - what the hour sheet says beside these hours (the office reads it as the list opens; it is never written to)
+  const hs=((L.warm&&L.warm.sheet)||[]).map(x=>`<div class="jm-q" style="margin:6px 0 0"><div class="small">⚠ ${esc(x)}</div></div>`).join('');
+  return html+hs+`<p class="small muted" style="margin:4px 0 0">Only approved hours are billed, each person's own, rounded to the half hour. ${ap?'Tap a shift to fix it.':''}</p>`;
 }
 function invHoursMore_(k){ if(!invList) return; invList.hoursAll=invList.hoursAll||{}; invList.hoursAll[k]=true; invHoursPaint_(); }
 function invEntryOf_(r){ return { EntryID:r.id, ClockIn:r.in||'', ClockOut:r.out||'', 'Break Hrs':r.breakHrs||0, Notes:r.notes||'', Status:r.status||'',
@@ -5326,21 +5437,28 @@ async function invListSave(){
   const items=L.items.filter(it=>it.desc).map(it=>({sku:it.sku,desc:it.desc,qty:it.qty,unit:it.unit,uom:it.uom||'',supplier:it.supplier,invoice:it.invoice,bought:it.bought}));
   if(L.skip) return invSkipBuild_(L, btn, items);
   if(!items.some(it=>it.qty>0) && !confirm('No parts on the list — build a labour-only draft?')) return;
-  btn.disabled=true; btn.textContent='Sending…';
+  btn.disabled=true; btn.textContent='⚡ Building it…';   // v202
   try{
     const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000});
     ilShelfAfter_(r);
     if(r&&r.ask){ btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.snap=invSnap_(L); return invAskCust_(r.ask); }   // v201
+    // v202 - the office built it in this same tap (or stopped on something fixed right here on the list)
+    if(r&&r.status){
+      if(r.status.state==='stopped'){ btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.savedAt=new Date().toISOString(); L.snap=invSnap_(L); return invStopCard_(r.status); }
+      const ref0=L.ref; invList=null;
+      return invDoneSheet_(ref0, r.status, r);
+    }
     // v194 - a job invoiced on the spot gets no initial draft (audit 4): its invoice is final already
     if(r&&r.refused){ invList=null; closeSheet(); toast(String(r.note||'This job already has its invoice').replace(/[.\s]+$/,'')+'.', 9000); return; }
     if(r&&r.already){ toast('Not started: '+String(r.note||'another build is running').replace(/[.\s]+$/,'')+'.', 9000); btn.disabled=false; btn.textContent='🧾 Build initial draft'; L.snap=invSnap_(L); return; }   // v175
     delete (S._fdQb||{})[fdKey(L.ref.po||'', L.ref.jobSite)];   // v175 - an invoice is on its way: ask again next time
     invList=null; closeSheet();
     toast((r&&r.fired
-      ? `Saved ${r.lines} part line(s) ($${Number(r.partsCost||0).toFixed(2)} at cost). Claude started on it — the draft should be in QuickBooks in about 5–10 minutes.`
+      ? `Saved ${r.lines} part line(s) ($${Number(r.partsCost||0).toFixed(2)} at cost). ${r.officeWhy?'The office could not build this one itself ('+r.officeWhy+'), so Claude':'Claude'} started on it — the draft should be in QuickBooks in about 5–10 minutes.`
       : `Saved ${r.lines} part line(s). Initial draft requested.` + (r&&r.note?' ('+r.note+')':''))+ilShelfMsg_(r), 9000);
   }catch(e){
-    if (e && e.kind === 'network'){ invList=null; closeSheet(); toast('The office was slow to answer, but the list has most likely been saved and sent — watch for the "Initial draft ready" email before trying again.', 8000); return; }
+    if (e && e.kind === 'network'){ const po=L.ref.po||'', job=L.ref.jobSite; invList=null; closeSheet(); setTimeout(()=>fdPeek(po, job), 20000);
+      toast('The office was slow to answer, but the list is most likely saved and the draft built. Open the job in a minute: it says what happened. Look before building again.', 9000); return; }
     toast(e.message); btn.disabled=false; btn.textContent='🧾 Build initial draft';
   }
 }
@@ -5354,11 +5472,17 @@ async function invSkipBuild_(L, btn, items){
   const warn=invSkipWarn_(L).map(x=>x.replace(/<[^>]+>/g,''));
   if(warn.length && !confirm(warn.join('\n\n')+'\n\nBuild the final draft anyway?')) return;
   if(!S.online) return toast('You need signal to build the invoice.');
-  btn.disabled=true; btn.textContent='Starting Claude…';
+  btn.disabled=true; btn.textContent='⚡ Building it…';   // v202
   try{
     const r=await api('invoiceMaterialsSave',{po:L.ref.po||'', jobSite:L.ref.jobSite, items, build:true, skip:true, ...(L.billTo?{billTo:L.billTo}:{})},{timeout:90000});
     ilShelfAfter_(r); L.savedAt=new Date().toISOString(); L.snap=invSnap_(L);
     if(r&&r.ask){ btn.disabled=false; btn.textContent='✅ Build final draft now'; return invAskCust_(r.ask); }   // v201
+    // v202 - the office built both halves in this same tap (or stopped on something fixed right here on the list)
+    if(r&&r.status){
+      if(r.stopped && r.status.state==='stopped'){ btn.disabled=false; btn.textContent='✅ Build final draft now'; return invStopCard_(r.status); }
+      const ref0=L.ref; invList=null;
+      return invDoneSheet_(ref0, r.status, r);
+    }
     if(r&&r.refused){
       fdQbSet_(fk, r.invoiceNo||'');
       invList=null; navBack(); toast(String(r.note||'This job already has an invoice').replace(/[.\s]+$/,'')+'.', 9000); return;
@@ -5370,7 +5494,7 @@ async function invSkipBuild_(L, btn, items){
       delete (S._fdQb||{})[fk];
       fdWatch(L.ref.po||'', L.ref.jobSite, Date.now(), {skip:true, stage:'initial'});
       invList=null; navBack();
-      const say='Straight to the final draft: first the invoice with the hours and the parts (2–5 minutes), then the markup (about a minute). You can close this — a message comes up when it is done.';
+      const say=(r.officeWhy?'The office could not build this one itself ('+r.officeWhy+'), so Claude is on it. ':'')+'Straight to the final draft: first the invoice with the hours and the parts (2–5 minutes), then the markup (about a minute). You can close this — a message comes up when it is done.';
       const fn=fdNoteEl(fk);
       if(fn) fn.textContent=say;
       else toast(`Saved ${r.lines} part line(s). Claude started the final draft — usually 3–6 minutes. A message comes up when it is done.`+ilShelfMsg_(r), 9000);
@@ -11743,6 +11867,7 @@ function qboPaint(r, msg){
       ${r.connected?`<div class="row" style="gap:8px;margin-top:8px"><button class="secondary grow" onclick="qboTest(this)">Test it</button><button class="ghost grow" style="color:var(--bad)" onclick="qboDisconnect(this)">Disconnect</button></div>`
         : r.keys?`<button style="width:100%;margin-top:8px" onclick="qboConnect(this)">Connect QuickBooks</button>`:''}
     </div>
+    ${r.connected?obFastHtml_(r):''}
     ${r.connected&&r.spot?jfSettingsHtml_(r.spot):''}
     <div class="card" style="margin:8px 0">
       <h3 style="margin-top:0">Intuit app keys</h3>

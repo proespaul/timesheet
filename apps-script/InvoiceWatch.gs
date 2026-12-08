@@ -55,6 +55,7 @@ function iwVoid_(inv) { return jfR2_(inv.TotalAmt) === 0 && /\bvoid/i.test(Strin
 function iwCreated_(inv) { return iwMs_(inv && inv.MetaData && inv.MetaData.CreateTime); }
 function iwUpd_(inv) { return String((inv && inv.MetaData && inv.MetaData.LastUpdatedTime) || ''); }
 function iwInitialMemo_(pn) { return /initial\s+draft/i.test(String(pn || '')); }
+function iwPermitWords_(mk) { return mk && mk.permit > 0 ? ', and the ' + iwMoney_(mk.permit) + ' permit at cost' : ''; }   // v172
 
 /* ---------------- which job an invoice is ---------------- */
 function iwRow_(po) {
@@ -129,11 +130,21 @@ function iwMarkup_(L, mi) {
   if (!mi || !mi.lines.length) return { state: 'unknown' };
   var t = (mi.tier != null ? Number(mi.tier) : 43) / 100, now = 0;
   L.parts.forEach(function (l) { now += jfR2_(l.Amount); });
+  // v172 - several lines that add up to the saved cost ARE at cost, whatever each line holds: the office's initial draft puts the
+  // consumables on one Misc. line, which matches no single part on the list. The same for a total that is the cost with the markup.
+  if (L.parts.length > 1 && mi.cost > 0) {
+    if (iwNear_(now, mi.cost, 0.02)) return { state: 'cost', cost: mi.cost, price: jfR2_(now), tier: Math.round(t * 100) };
+    var tol = Math.max(0.05, 0.006 * L.parts.length);
+    if (iwNear_(now, jfR2_(mi.cost * (1 + t)), tol) || iwNear_(now, mi.price, tol)) return { state: 'marked', cost: mi.cost, price: jfR2_(now), tier: Math.round(t * 100) };
+  }
   if (L.parts.length === 1) {
     var p0 = L.parts[0], a0 = jfR2_(p0.Amount), q0 = Number((p0.SalesItemLineDetail || {}).Qty) || 0;
     var all = jfR2_(jfR2_(mi.cost * (1 + t)) + mi.permits);
-    if (q0 === 1 && (iwNear_(a0, all, 0.05) || iwNear_(a0, jfR2_(mi.price + mi.permits), 0.05) || iwNear_(a0, mi.price, 0.05)) && !iwNear_(a0, mi.cost, 0.05))
-      return { state: 'marked', cost: mi.cost, price: a0, tier: Math.round(t * 100), one: true };
+    if (q0 === 1 && (iwNear_(a0, all, 0.05) || iwNear_(a0, jfR2_(mi.price + mi.permits), 0.05) || iwNear_(a0, mi.price, 0.05)) && !iwNear_(a0, mi.cost, 0.05)) {
+      // v172 - the permit fee sits inside the one Materials line at cost: said apart, so $452.64 -> $1,000.36 does not read as a 121 % markup
+      var inPermit = mi.permits > 0 && !iwNear_(a0, mi.price, 0.05) ? mi.permits : 0;
+      return { state: 'marked', cost: mi.cost, price: jfR2_(a0 - inPermit), permit: inPermit, tier: Math.round(t * 100), one: true };
+    }
   }
   var kinds = L.parts.map(function (l) {
     var d = l.SalesItemLineDetail || {}, q = Number(d.Qty) || 0, amt = jfR2_(l.Amount);
@@ -316,7 +327,7 @@ function iwCheck_(inv, t) {
   var items = [], add = function (ok, stop, txt, fix) { items.push({ ok: ok, stop: !!stop, t: txt, fix: fix || '' }); };
   var po = t.po, pn = String(inv.PrivateNote || ''), initial = iwInitialMemo_(pn), sent = iwSent_(inv), L = iwLines_(inv);
   var mk = iwMarkup_(L, t.mi), hand = initial && mk.state === 'marked', H = t.H || null;
-  if (mk.state === 'marked') add(true, false, 'Markup on the parts, once' + (mk.cost ? ' (' + iwMoney_(mk.cost) + ' at cost → ' + iwMoney_(mk.price) + ')' : ''));
+  if (mk.state === 'marked') add(true, false, 'Markup on the parts, once' + (mk.cost ? ' (' + iwMoney_(mk.cost) + ' at cost → ' + iwMoney_(mk.price) + iwPermitWords_(mk) + ')' : ''));
   else if (mk.state === 'cost') add(false, true, initial ? 'Parts are still at cost - tap Build Final Draft for the markup' : 'Parts are at cost and the memo no longer says INITIAL DRAFT, so the markup would never go on');
   else if (mk.state === 'twice') add(false, true, 'Parts look marked up twice - check their prices');
   else if (mk.state === 'partly') add(false, true, 'Some parts are at cost and some already carry the markup');
@@ -496,7 +507,7 @@ function iwSweep_(opt) {
   var waiting = iwWaiting_(), rows = null, byPo = {}, mark = started, cut = false;
   try { rows = fdRows_(); } catch (eR) { rows = []; }
   var want = opt.po ? poKeyV_(opt.po) : '';
-  var list = [];
+  var list = [], seenInv = [];   // v172 - seenInv: what the office's copy of QuickBooks' invoices is brought up to date with
   got.forEach(function (inv) {
     if (!inv || !inv.Id || iwVoid_(inv)) return;
     var who = iwPoOf_(inv); if (!who) return;
@@ -519,11 +530,13 @@ function iwSweep_(opt) {
     out.looked++;
     var t = iwOne_(inv, x.who, opt.why || 'timer', {});
     if (t.busy || t.stale) return;
+    if (!(t.did && t.did.length)) seenInv.push(t.inv || inv);   // a treated one was posted by iwTreat_ already
     if (t.did && t.did.length) out.treated++;
     var row = iwRow_(po) || {}, job = row.company || row.contact || po;
     if (forSkip) { var r1 = iwSkipFound_(po, job, inv, t, w); if (r1 === 'fired') out.handed++; else out.answered++; }
     else if (forInit) { iwInitFound_(po, job, inv, t, w); out.answered++; }
   });
+  if (seenInv.length) { try { qbInvoicesPost_({ email: 'system' }, { invoices: seenInv, by: 'Office invoice watch' }); } catch (eQp) {} }
   if (!opt.po) {
     props.setProperty(IW_.SINCE, String(cut ? mark : started));
     try { iwPrune_(props); } catch (eP) {}
@@ -597,19 +610,22 @@ function iwFinalGuard_(po, job, docIn) {
   var row = iwRow_(po) || {}, jb = job || row.company || row.contact || po, L = iwLines_(inv), mk = iwMarkup_(L, iwMi_(po, jb)), initial = iwInitialMemo_(inv.PrivateNote);
   if (mk.state === 'marked') {
     var t = iwOne_(inv, { po: poKeyV_(po), how: 'tap' }, 'tap', { dateIt: true, force: true });
-    return { go: false, why: 'hand', doc: n, did: t.did || [],
-      note: 'Invoice #' + n + ' already has the markup on its parts (' + iwMoney_(mk.cost) + ' at cost, ' + iwMoney_(mk.price) + ' on the invoice), so it was not marked up again' +
+    // v172 - 'hand': finished by hand while its memo still said INITIAL DRAFT; 'final': it is simply the final draft already
+    return { go: false, why: initial ? 'hand' : 'final', doc: n, did: t.did || [],
+      note: 'Invoice #' + n + ' already has the markup on its parts (' + iwMoney_(mk.cost) + ' at cost, ' + iwMoney_(mk.price) + ' on the invoice' + iwPermitWords_(mk) + '), so it was not marked up again' +
         ((t.did || []).length ? '. The office ' + t.did.join(', ') : '') };
   }
   if (mk.state === 'twice') return { go: false, why: 'twice', doc: n, note: 'Invoice #' + n + ' has parts that look marked up twice. Put every part back at cost in QuickBooks, then tap Build Final Draft again' };
   if (mk.state === 'partly') return { go: false, why: 'partly', doc: n, note: 'Invoice #' + n + ' has some parts at cost and some already marked up. Put every part back at cost in QuickBooks (or finish it by hand), then tap again' };
   if (!initial && mk.state === 'cost') {
     try {
-      qboApi_('post', 'invoice', { Id: String(inv.Id), SyncToken: String(inv.SyncToken == null ? '0' : inv.SyncToken), sparse: true, PrivateNote: iwMemoFor_(poKeyV_(po), row, true) });
+      var putBack = qboApi_('post', 'invoice', { Id: String(inv.Id), SyncToken: String(inv.SyncToken == null ? '0' : inv.SyncToken), sparse: true, PrivateNote: iwMemoFor_(poKeyV_(po), row, true) });
+      if (putBack && putBack.Invoice && putBack.Invoice.Id) inv = putBack.Invoice;   // v172 - as QuickBooks has it now
       try { log_({ email: 'system' }, 'invoiceWatch', jb, po, 'invoice #' + n + ': INITIAL DRAFT put back in its memo before the final draft (its parts were still at cost)'); } catch (eL) {}
       g.note = 'Its memo had lost INITIAL DRAFT while every part was still at cost: the words were put back so the markup goes on';
     } catch (eP) { return { go: false, why: 'memo', doc: n, note: 'Invoice #' + n + '\'s parts are at cost but its memo no longer says INITIAL DRAFT, so the final draft would leave them at cost. Type INITIAL DRAFT in its memo in QuickBooks, then tap again' }; }
   }
+  g.inv = inv;   // v172 - read a moment ago: the office's own final draft starts from it
   return g;
 }
 
