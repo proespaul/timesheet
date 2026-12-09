@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 204;   // v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+const APP_V = 205;   // v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
 // const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
@@ -4155,11 +4155,86 @@ async function loadJobs(){
   catch(e){ if(!S.jobsData) toast(e.message); }
   S.jobsLoading=false; if(S.tab==='jobs') render();
 }
+/* v205 - THE CUSTOMER'S DETAILS (Paul, 9 Dec: "click on their name and have all their details shown ... so I can quickly
+   go to maps with their address"). Tap the name on a job: contact, company, phone, email, job address and the work, from
+   the job's PO Log row - straight from the list the phone already holds, so it shows at once (and offline). Call, text,
+   email, Maps and directions are one tap each, and ✏️ Correct details writes the job's PO Log row.
+   Only for those who may book jobs: the crew's phones never carry a customer's phone, email or address. */
+function custMayDetails_(){ const m=S.me||{}; return m.role==='admin' || !!(m.permissions&&m.permissions.approveHours); }
+function custFind_(ref){
+  const L=S.customers||[], po=String(ref.po||'').trim().toUpperCase(), nm=sjNorm(ref.jobSite);
+  return (po && L.find(c=>String(c.po||'').trim().toUpperCase()===po)) || (nm && L.find(c=>sjNorm(c.name)===nm)) || null;
+}
+function mapsUrl_(a){ return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(a); }
+function dirUrl_(a){ return 'https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(a); }
+async function openCustomerCard(pk){
+  const ref=dereg(pk); if(!ref) return;
+  if(!custMayDetails_()) return;
+  custHydrateSync_();
+  let c=custFind_(ref);
+  if((!c || !c.d) && S.online){ try{ await loadCustomers(true); }catch(e){} c=custFind_(ref); }
+  if((!c || !c.d) && S.online && ref.po){   // a row added by hand a moment ago: asked of the office directly
+    try{ const x=await api('customerFromPo',{po:ref.po},{timeout:30000});
+      c={name:ref.jobSite, po:x.po||ref.po, project:x.project||'', status:x.status||'', d:{contact:x.contact,company:x.company,phone:x.phone,email:x.email,address:x.address,work:''}}; }catch(e){}
+  }
+  if(!c || !c.d) return toast(S.online?'No PO Log row found for this job.':'The customer details are not on this phone yet — open the app once with signal.');
+  navPush(); navSelf(()=>openCustomerCard(pk));
+  const d=c.d||{}, tel=String(d.phone||'').replace(/[^\d+]/g,''), addr=String(d.address||'').trim();
+  const row=(label,html)=>html?`<div class="row between" style="padding:8px 0;border-bottom:1px solid var(--line,rgba(0,0,0,.08));gap:12px"><span class="small muted" style="flex:0 0 auto">${label}</span><span style="text-align:right;overflow-wrap:anywhere">${html}</span></div>`:'';
+  const btn=(href,icon,label,cls)=>`<a href="${esc(href)}" ${/^https/.test(href)?'target="_blank" rel="noopener"':''} style="text-decoration:none;flex:1 1 45%"><button class="${cls||'secondary'}" style="width:100%">${icon} ${label}</button></a>`;
+  const others=(S.customers||[]).filter(x=>x!==c && x.po && (sjNorm(x.name)===sjNorm(c.name) || (d.phone && x.d && String(x.d.phone||'').replace(/\D/g,'')===String(d.phone).replace(/\D/g,'') && String(d.phone).replace(/\D/g,'').length>=7)))
+    .sort((a,b)=>String(b.po).localeCompare(String(a.po))).slice(0,8);
+  sheet(`<h2 style="margin-bottom:2px">👤 ${esc(c.name||ref.jobSite)}</h2>
+    <p class="small muted" style="margin-top:0">${esc([c.po, c.status, c.project].filter(Boolean).join(' · '))}</p>
+    ${addr?`<div class="row" style="gap:8px;flex-wrap:wrap;margin:10px 0 4px">${btn(mapsUrl_(addr),'🗺','Open in Maps','')}${btn(dirUrl_(addr),'🚗','Directions')}</div>`:''}
+    ${tel||d.email?`<div class="row" style="gap:8px;flex-wrap:wrap;margin:6px 0 4px">${tel?btn('tel:'+tel,'📞','Call'):''}${tel?btn('sms:'+tel,'💬','Text'):''}${d.email?btn('mailto:'+d.email,'✉️','Email'):''}</div>`:''}
+    <div style="margin:8px 0 12px">
+      ${row('Contact', esc(d.contact||''))}
+      ${row('Company', esc(d.company||''))}
+      ${row('Phone', tel?`<a href="tel:${esc(tel)}">${esc(d.phone)}</a>`:'<span class="muted">none on file</span>')}
+      ${row('Email', d.email?`<a href="mailto:${esc(d.email)}">${esc(d.email)}</a>`:'<span class="muted">none on file</span>')}
+      ${row('Job address', addr?`<a href="${esc(mapsUrl_(addr))}" target="_blank" rel="noopener">${esc(addr)}</a>`:'<span class="muted">none on file</span>')}
+      ${row('Work', esc(d.work||''))}
+    </div>
+    ${others.length?`<div class="small muted" style="margin:4px 0">Their other jobs</div>${others.map(x=>`<div class="row between small" style="padding:3px 0"><span>${esc(x.po)}${x.project?' · '+esc(x.project):''}</span><span class="muted">${esc(x.status||'')}</span></div>`).join('')}`:''}
+    <div class="row" style="margin-top:14px;gap:8px">
+      ${S.me&&S.me.role==='admin'?`<button class="secondary grow" onclick="openCustomerEdit('${pk}')">✏️ Correct details</button>`:''}
+      <button class="secondary grow" onclick="closeSheet()">Close</button>
+    </div>`);
+}
+function openCustomerEdit(pk){
+  const ref=dereg(pk); if(!ref) return;
+  const c=custFind_(ref); if(!c||!c.d||!c.po) return toast('This job has no PO Log row to correct.');
+  navPush(); navSelf(()=>openCustomerEdit(pk));
+  const d=c.d, f=(id,label,v,type)=>`<label>${label}</label><input id="${id}" type="${type||'text'}" value="${esc(v||'')}">`;
+  sheet(`<h2>✏️ ${esc(c.name)}</h2>
+    <p class="small muted" style="margin-top:0">Saved to job ${esc(c.po)}'s row on the PO Log.</p>
+    ${f('cuContact','Contact person',d.contact)}${f('cuCompany','Company',d.company)}
+    ${f('cuPhone','Phone',d.phone,'tel')}${f('cuEmail','Email',d.email,'email')}${f('cuAddr','Job address',d.address)}
+    <button id="cuSave" style="width:100%;margin-top:12px" onclick="saveCustomerEdit('${pk}')">Save</button>
+    <button class="secondary" style="width:100%;margin-top:6px" onclick="navBack()">Cancel</button>`);
+}
+async function saveCustomerEdit(pk){
+  const ref=dereg(pk), c=ref&&custFind_(ref); if(!c||!c.d) return;
+  if(!S.online) return toast('You need signal to save the change.');
+  const now={contact:val('cuContact').trim(), company:val('cuCompany').trim(), phone:val('cuPhone').trim(), email:val('cuEmail').trim(), address:val('cuAddr').trim()};
+  if(now.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(now.email)) return toast('That email does not look right.');
+  const fields={}; Object.keys(now).forEach(k=>{ if(now[k]!==String(c.d[k]||'')) fields[k]=now[k]; });
+  if(!Object.keys(fields).length){ toast('Nothing changed.'); return navBack(); }
+  const b=document.getElementById('cuSave'); if(b){ b.disabled=true; b.textContent='Saving…'; }
+  try{
+    await api('poLogUpdate',{po:c.po, fields},{timeout:60000});
+    Object.assign(c.d, fields);
+    DB.setCache('customers2',{list:S.customers, ts:S.customersAt||Date.now()}); custSave_(S.customers, S.customersAt||Date.now());
+    toast('Saved to the PO Log ✓'); navBack();
+  }catch(e){ toast(e.message); if(b){ b.disabled=false; b.textContent='Save'; } }
+}
 function openJobDetail(k){
   const j=dereg(k); if(!j) return;
   navSelf(()=>openJobDetail(k));
   const pk=reg({jobSite:j.name, po:j.po||''});
-  sheet(`<h2>${esc(j.name||j.po||'—')}</h2>
+  const canCust=custMayDetails_();   // v205 - the office only: the crew never get a customer's phone, email or address
+  sheet(`${canCust?`<h2 style="cursor:pointer" onclick="openCustomerCard('${pk}')">${esc(j.name||j.po||'—')} <span style="font-size:15px;color:var(--accent2);font-weight:600;white-space:nowrap">👤 details ›</span></h2>`:`<h2>${esc(j.name||j.po||'—')}</h2>`}
     ${j.project?`<p class="small" style="margin:-6px 0 6px">${esc(j.project)}</p>`:''}
     <p class="small muted">${j.po?('PO '+esc(j.po)+' · '):''}${esc(j.status||'')} ·
       <b>${j.hours.toFixed(2)} hrs</b> ≈ $${j.cost.toFixed(2)} labour${j.pending?` · ${j.pending.toFixed(2)} hrs pending`:''}</p>
