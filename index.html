@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 206;   // v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+const APP_V = 207;   // v207 (24 Dec) - THE STUCK CLOCK (Elijah, 18-21 Dec): a shift closed on the phone with no signal stays closed when its punches are sent in the background (sw.js), a waiting clock-in that lands no longer reopens a finished entry in the list, the phone's own closed record beats a running clock in the saved copy, and breaks tapped with no signal survive a restart | v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
 // const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
@@ -1748,6 +1748,39 @@ function officeDo_(action, payload, undo, okMsg){
     try{ if(undo) undo(e); }catch(_){}
   });
 }
+/* v207 - A CLOCK-IN THAT WAITED ON THE PHONE HAS REACHED THE OFFICE: the shift takes the office's id, and nothing
+   else about it changes on this phone (Elijah, 17-21 Dec).
+   This used to put the office's answer - the shift as it stood at the clock-in tap, still running - over whatever
+   the phone held under the tmp_ id. For a shift already CLOSED on the phone (worked and clocked out with no
+   signal) that swapped the finished entry, with the times and the notes from the review, for an open one: the
+   "Thu 17 Dec 9:39 - —" row in his list, saved to the phone with it and still there four days later.
+     - closed on this phone: it stays closed and is only renamed;
+     - the office answers with a shift it has already closed (a replay): a closed entry, never a running clock;
+     - still running: the office's entry, keeping the breaks tapped on this phone (the review reads the break
+       from them, and the office only hears of them in the punches that follow). */
+function brkHas_(e){ try{ return (JSON.parse((e&&e['Breaks JSON'])||'[]')||[]).length>0; }catch(_){ return false; } }
+function landIn_(tmpId, ent){
+  if (!ent || !ent.EntryID) return;
+  const me = id => !!id && (id===ent.EntryID || (!!tmpId && id===tmpId));
+  const running = !!(S.openEntry && me(S.openEntry.EntryID));
+  const list = S.entries||[];
+  const ci = list.findIndex(x => x && x.ClockOut && me(x.EntryID));
+  if (ci>=0){
+    const mine = { ...list[ci], EntryID: ent.EntryID };
+    ['Date','Day','PeriodKey','Punch At'].forEach(k=>{ if(!mine[k] && ent[k]) mine[k]=ent[k]; });
+    S.entries = list.map((x,j)=> j===ci ? mine : x).filter((x,j)=> j===ci || !(x && me(x.EntryID)));
+    if (running) S.openEntry = null;
+    return;
+  }
+  const i = list.findIndex(x => x && me(x.EntryID));
+  if (ent.ClockOut){
+    if (i>=0) S.entries[i] = ent; else if (running) upsertLocalEntry(ent);
+    if (running) S.openEntry = null;
+    return;
+  }
+  if (running) S.openEntry = brkHas_(S.openEntry) ? { ...ent, 'Breaks JSON': S.openEntry['Breaks JSON'] } : ent;
+  if (i>=0) S.entries[i] = running ? S.openEntry : ent;
+}
 let syncing = false;
 /* A tmp_ id is 'tmp_' + Date.now() taken at the tap, and the clock-in's `at` is stamped the
    same millisecond — so the real entry can be found again by its ClockIn time even after the
@@ -1755,7 +1788,10 @@ let syncing = false;
    the server once. */
 async function resolveTmp_(tmpId, list){
   const ms = Number(String(tmpId).slice(4)); if (!ms) return null;
-  const near = (arr) => (arr||[]).find(e => e && e.ClockIn && e.EntryID && String(e.EntryID).indexOf('tmp_')!==0 && Math.abs(new Date(e.ClockIn).getTime()-ms) < 2500);
+  /* v207 - by the office's Punch At too: that is the tap itself and is never edited, while ClockIn is whatever the
+     clock-out review made it (Elijah's 12:08 tap became 12:00), after which the tap time found nothing. */
+  const at = (v) => v ? Math.abs(new Date(v).getTime()-ms) < 2500 : false;
+  const near = (arr) => (arr||[]).find(e => e && e.EntryID && String(e.EntryID).indexOf('tmp_')!==0 && (at(e['Punch At']) || at(e.ClockIn)));
   let hit = near(S.entries) || (S.openEntry && near([S.openEntry]));
   if (!hit && list) hit = near(list);
   if (!hit && !list){ try { const d = await apiBg('bootstrap'); hit = near(d.entries) || near([d.openEntry]); } catch(e){} }
@@ -1820,9 +1856,7 @@ async function flushQueue(){
         const data=r.data;
         if (it.tempId && data && data.entry && data.entry.EntryID){
           idMap[it.tempId] = data.entry.EntryID; rememberId_(it.tempId, data.entry.EntryID);
-          if (S.openEntry && S.openEntry.EntryID===it.tempId) S.openEntry = data.entry;
-          const ix=(S.entries||[]).findIndex(x=>x.EntryID===it.tempId);
-          if (ix>=0) S.entries[ix] = data.entry;
+          landIn_(it.tempId, data.entry);   // v207 - the office's id, and nothing else about the shift changes here
         }
         await DB.del(it.qid); done.add(it.qid); processed++; okN++;
       }
@@ -1865,9 +1899,7 @@ async function flushQueue(){
           rememberId_(it.tempId, data.entry.EntryID); // remember across flush runs AND restarts
           // A clock-in delivered LATE: repair local state still holding the temp id, so
           // the running clock and any follow-up actions use the real entry.
-          if (S.openEntry && S.openEntry.EntryID===it.tempId) S.openEntry = data.entry;
-          const ix=(S.entries||[]).findIndex(x=>x.EntryID===it.tempId);
-          if (ix>=0) S.entries[ix] = data.entry;
+          landIn_(it.tempId, data.entry);   // v207 - the office's id, and nothing else about the shift changes here
         }
         await DB.del(it.qid); processed++;
       } catch(e){
@@ -2063,12 +2095,31 @@ async function signOut(){
 /* ============================================================================
  * BOOT / REFRESH
  * ==========================================================================*/
+/* v207 - THE PHONE'S OWN RECORD BEATS A RUNNING CLOCK IT WAS HANDED (Elijah, 21 Dec). The saved copy the first
+   screen is painted from could say a shift is still running while the list beside it holds that same shift
+   closed by this phone (the same id, or the tmp_ id this phone knew it by): the state the service worker left
+   behind until v207 - see bootPatch_ in sw.js. With signal the office puts it right in seconds. With none there
+   is no office to ask, and the app showed a 69-hour running clock for a shift that was closed and approved.
+   The phone clocked that shift out itself, so it is closed. Only a copy with real hours counts - a clock-out
+   after its clock-in, hours filled in - never the zero-length segment an old job switch could leave behind. */
+function bootHeal_(d){
+  const o=d&&d.openEntry; if (!o || !o.EntryID) return false;
+  const list=d.entries||[];
+  const ci=list.findIndex(e=>e && e.ClockOut && (e.EntryID===o.EntryID || tempIdMap[e.EntryID]===o.EntryID) &&
+    new Date(e.ClockOut)-new Date(e.ClockIn)>0 && e.Hours!=null && e.Hours!=='');
+  if (ci<0) return false;
+  const mine={ ...list[ci], EntryID:o.EntryID };
+  d.entries=list.map((e,j)=> j===ci ? mine : e).filter((e,j)=> j===ci || !(e && e.EntryID===o.EntryID));
+  d.openEntry=null;
+  return true;
+}
 async function boot(){
   try{ history.replaceState({tab:S.tab||'clock'},''); }catch(e){}
   // Stale-while-revalidate: paint instantly from the cached bootstrap, refresh in background.
   const cached = await DB.getCache('bootstrap');
   try { tempIdMap = Object.assign({}, (await DB.getCache('tempIdMap'))||{}, tempIdMap); } catch(e){} // v42: survives restarts
-  if (cached){ applyBootstrap(cached); overlayQueued_(await DB.all()); S.booted = true; render(); }
+  if (cached){ const healed = bootHeal_(cached); applyBootstrap(cached); if (healed) saveBootCache();
+    overlayQueued_(await DB.all()); S.booted = true; render(); }
   else render(true); // first-ever load: show spinner
   queueCount_();
   try {
@@ -2176,13 +2227,20 @@ function overlayQueued_(items, withHeld){
   (items||[]).filter(it=>withHeld || !it.held).sort((a,b)=>a.ts-b.ts).forEach(it=>{
     const p=it.payload||{};
     if (it.action==='clockIn' || it.action==='switchJobSite'){
-      if (it.action==='switchJobSite' && S.openEntry && !S.openEntry._pending){
+      const id = it.tempId || ('tmp_'+it.ts);
+      /* v207 - the shift this punch started may already be the one on this phone (the saved copy holds it, with
+         the breaks tapped since). This built it again from the punch alone, so an app restarted with no signal
+         lost the day's breaks and the clock-out review offered 0 minutes; and a job switch paused the NEW
+         segment against itself, leaving a zero-length copy of it in the list. Now the breaks stay, and only a
+         different shift is paused. */
+      const cur = S.openEntry && (S.openEntry.EntryID===id || (!!tempIdMap[id] && S.openEntry.EntryID===tempIdMap[id])) ? S.openEntry : null;
+      if (it.action==='switchJobSite' && S.openEntry && !S.openEntry._pending && !cur){
         const at=p.at||new Date(it.ts).toISOString();     // v134 - with its hours (audit: same gap as the clock-out)
         upsertLocalEntry({ ...S.openEntry, ClockOut:at, ...ovHours_(S.openEntry, at, true), Source:'paused' });
       }
-      const id = it.tempId || ('tmp_'+it.ts);
       S.openEntry = { EntryID: tempIdMap[id]||id, ClockIn: p.at||new Date(it.ts).toISOString(), Company:p.company||'',
-        'Customer/Job Site':p.jobSite||'', 'PO#':p.poNumber||'', Status:'approved', Source:'live', _local:true, _pending:true };
+        'Customer/Job Site':p.jobSite||'', 'PO#':p.poNumber||'', Status:'approved', Source:'live', _local:true, _pending:true,
+        ...(cur && brkHas_(cur) ? { 'Breaks JSON': cur['Breaks JSON'] } : {}) };
     } else if (it.action==='clockOut' && S.openEntry){
       const id = tempIdMap[p.entryId]||p.entryId;
       if (S.openEntry.EntryID===id || S.openEntry.EntryID===p.entryId){
