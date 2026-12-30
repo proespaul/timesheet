@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 209;   // v209 (30 Dec) - AUDIT OF v208: a photo or video leaves the phone only when the office has it (an office error no longer deletes it), a failed file waits longer before each new try, a file sent twice is saved once (office v177), waiting files show again after the app is reopened, a full phone is said, and the clock-out review and Add photo/video use the same line | v208 (30 Dec) - Photos / videos button on the clock screen while clocked in (several at once, works with no signal, sent after the punches) | v207 (24 Dec) - THE STUCK CLOCK (Elijah, 18-21 Dec): a shift closed on the phone with no signal stays closed when its punches are sent in the background (sw.js), a waiting clock-in that lands no longer reopens a finished entry in the list, the phone's own closed record beats a running clock in the saved copy, and breaks tapped with no signal survive a restart | v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+const APP_V = 210;   // v210 (30 Dec) - a phone that cannot keep a file still sends it straight away when it has signal; opening the app retries what failed for lack of signal, not what the office said no to | v209 (30 Dec) - AUDIT OF v208: a photo or video leaves the phone only when the office has it (an office error no longer deletes it), a failed file waits longer before each new try, a file sent twice is saved once (office v177), waiting files show again after the app is reopened, a full phone is said, and the clock-out review and Add photo/video use the same line | v208 (30 Dec) - Photos / videos button on the clock screen while clocked in (several at once, works with no signal, sent after the punches) | v207 (24 Dec) - THE STUCK CLOCK (Elijah, 18-21 Dec): a shift closed on the phone with no signal stays closed when its punches are sent in the background (sw.js), a waiting clock-in that lands no longer reopens a finished entry in the list, the phone's own closed record beats a running clock in the saved copy, and breaks tapped with no signal survive a restart | v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
 // const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
@@ -1800,7 +1800,10 @@ const MEDIA_WAITS_=[1,2,5,15,30,60];   // minutes before a file that failed is t
 let mediaNow_ = [];      // files this phone holds or has sent since the app opened: { qid, ts, shift, isImg, thumb, status, why }
 let mediaRun_ = null;    // the one sender at a time
 let mediaBusy_ = 0;      // files being written to the phone or on their way to the office right now (the app does not reload itself meanwhile)
-let mediaForceAt_ = 0;   // "try every waiting file once now" was asked at this moment (Send now, the app opened, signal back)
+let mediaForceAt_ = 0;   // Send now: every waiting file gets one try from this moment, whatever it is waiting for
+let mediaNudgeAt_ = 0;   // v210 - the app opened, came back to the screen or has signal again: one try for the files that failed for lack of a
+                         // connection. A file the OFFICE said no to keeps its own wait: signal coming back changes nothing for it, and trying
+                         // it on every open would send the whole file again each time for the same no
 let mediaWokeAt_ = 0;
 let mediaAgain_ = false;  // somebody asked for a send while one was running: go round once more when it ends
 function smSame_(a, b){ return !!a && !!b && (a===b || tempIdMap[a]===b || tempIdMap[b]===a); }
@@ -1845,12 +1848,32 @@ async function mediaAdd_(f, to){
       if (!kept || !kept.blob || kept.blob.size!==blob.size) throw new Error('not kept');
     }catch(e){
       try{ await DB.del(qid); }catch(_){}
+      if (S.online && S.session) return await mediaDirect_(qid, ts, blob, payload, to, isImg, thumb, name);   // v210
       toast(`${name} could not be saved on this phone. Is its storage full?`, 9000); return '';
     }
     if (!mediaNow_.some(m=>m.qid===qid)) mediaNow_.push({ qid, ts, shift: to.entryId||'', isImg, thumb, status:'waiting', why:'' });
     queueCount_();
     return qid;
   } finally { mediaBusy_--; }
+}
+/* v210 - THIS PHONE COULD NOT KEEP THE FILE (no room left, or its storage is not answering). With signal it still goes:
+   once, straight from memory, the way the clock-out review and Add photo/video always sent before v209. If that fails
+   too, the person is told to pick it again - nothing is shown as waiting that the phone does not hold. */
+async function mediaDirect_(qid, ts, blob, payload, to, isImg, thumb, name){
+  const p={ ...payload };
+  if (typeof p.entryId==='string' && p.entryId.indexOf('tmp_')===0) p.entryId=tempIdMap[p.entryId]||'';   // a shift the office does not know yet: the job's folder only
+  if (!p.entryId) delete p.entryId;
+  mediaNow_.push({ qid, ts, shift: to.entryId||'', isImg, thumb, status:'sending', why:'' }); mediaPaint_();
+  try{
+    p.dataBase64=await fileToB64(blob);
+    await api('uploadMedia', p, { bg:true, timeout: mediaTimeout_(blob.size) });
+    mediaSay_(qid,'saved'); refresh(true).then(mediaPaint_, ()=>{});
+    return qid;
+  }catch(e){
+    mediaNow_=mediaNow_.filter(m=>m.qid!==qid); mediaPaint_();
+    toast(`${name} could not be kept on this phone, and sending it straight away did not work (${(e&&e.message)||'no answer'}). Take or pick it again.`, 10000);
+    return '';
+  }
 }
 /* the files still waiting from before the app was last closed, back on the lists */
 async function mediaLoad_(){
@@ -1917,14 +1940,14 @@ function mediaHeld_(all){
   return all.some(x=>PUNCH.test(x.action) && !x.held && !x.conflict && (x.tries||0)<20 && !inflightQids.has(x.qid) && !(x.payload && stuck.has(x.payload.entryId)));
 }
 function flushMedia_(force){
-  if (force) mediaForceAt_=Date.now();
+  if (force==='all') mediaForceAt_=Date.now(); else if (force) mediaNudgeAt_=Date.now();
   if (mediaRun_){ mediaAgain_=true; return mediaRun_; }
   mediaRun_ = sendMedia_().catch(e=>{ console.warn('media send', e); return 0; })
     .finally(()=>{ mediaRun_=null; if (mediaAgain_){ mediaAgain_=false; setTimeout(flushMedia_, 60); } });   // a file whose clock-in landed mid-run is not left for the one-minute pass
   return mediaRun_;
 }
 /* the app was opened, came back to the screen, or has signal again: every waiting file gets one try now (at most every two minutes) */
-function mediaWake_(){ const due=Date.now()-mediaWokeAt_ > 120000; if (due) mediaWokeAt_=Date.now(); return flushMedia_(due); }
+function mediaWake_(){ const due=Date.now()-mediaWokeAt_ > 120000; if (due) mediaWokeAt_=Date.now(); return flushMedia_(due ? 'net' : ''); }
 /* THE ONE WAY OUT */
 async function sendMedia_(){
   let sent=0; const looked=new Set(), tmp=v=>typeof v==='string' && v.indexOf('tmp_')===0;
@@ -1933,8 +1956,9 @@ async function sendMedia_(){
     const all=await DB.all();
     const mine=all.filter(x=>x.action==='uploadMedia' && !looked.has(x.qid)).sort((a,b)=>a.ts-b.ts);
     if (!mine.length || mediaHeld_(all)) break;
-    const now=Date.now(), forced=!!mediaForceAt_ && now-mediaForceAt_ < 600000, me=String((S.me&&S.me.email)||'').toLowerCase();
-    const it=mine.find(x=>(!(x.nextTry>now) || (forced && (x.lastTry||0) < mediaForceAt_)) && !(x.by && me && String(x.by).toLowerCase()!==me));
+    const now=Date.now(), fAll=!!mediaForceAt_ && now-mediaForceAt_ < 600000, fNet=!!mediaNudgeAt_ && now-mediaNudgeAt_ < 600000, me=String((S.me&&S.me.email)||'').toLowerCase();
+    const due=x=>!(x.nextTry>now) || (fAll && (x.lastTry||0) < mediaForceAt_) || (fNet && !x.said && (x.lastTry||0) < mediaNudgeAt_);
+    const it=mine.find(x=>due(x) && !(x.by && me && String(x.by).toLowerCase()!==me));
     if (!it) break;
     looked.add(it.qid);
     const p={ ...it.payload };
@@ -1971,7 +1995,7 @@ async function sendMedia_(){
     }
     const n=(it.tries||0)+1, msg=String(err.message||err);
     if (retryable_(err)){
-      await requeue_(it, { lastError:msg, lastTry:Date.now(), tries:n, nextTry:Date.now()+mediaWait_(n) });
+      await requeue_(it, { lastError:msg, lastTry:Date.now(), tries:n, said:false, nextTry:Date.now()+mediaWait_(n) });
       mediaSay_(it.qid,'waiting'); queueCount_();
       if (Date.now()-t0 < 20000) break;   // it failed at once: there is no connection to speak of, and the rest would fail the same way
       continue;                           // it ran a long time and then died: a smaller file behind it may still get through
@@ -1983,7 +2007,7 @@ async function sendMedia_(){
     }
     // any other no from the office (a Drive error, a full Drive): the file STAYS on this phone and is tried again
     const r=(it.refused||0)+1;
-    await requeue_(it, { lastError:msg, lastTry:Date.now(), tries:n, refused:r, nextTry:Date.now()+mediaWait_(r) });
+    await requeue_(it, { lastError:msg, lastTry:Date.now(), tries:n, refused:r, said:true, nextTry:Date.now()+mediaWait_(r) });
     if (r===3) await syncLogAdd_({ ts: Date.now(), what: describePunch_(it), why: msg+' (it is still on this phone: open Waiting to send to try it again or remove it)' });
     mediaSay_(it.qid,'refused',msg); queueCount_();
     if (r===1 && !document.getElementById('smNote') && !(S._upQid===it.qid && document.getElementById('uploadStatus')))
@@ -11619,7 +11643,7 @@ async function sendNow_(){
   if(!S.online) return toast('No signal - it will send by itself when you are back online.', 5000);
   toast('Sending…');
   let n=await flushQueue(); flushReceipts(); flushScans();
-  n += await flushMedia_(true);   // v209 - after the receipts have started, and every waiting file gets a try
+  n += await flushMedia_('all');   // v209 - after the receipts have started, and every waiting file gets a try
   await sendCount_();
   let no=false; try{ no=(await DB.all()).some(x=>x.refused); }catch(e){}
   if(no) toast('The office answered but did not take everything. Tap the badge at the top to see why.', 7000);
