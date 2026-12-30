@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 207;   // v207 (24 Dec) - THE STUCK CLOCK (Elijah, 18-21 Dec): a shift closed on the phone with no signal stays closed when its punches are sent in the background (sw.js), a waiting clock-in that lands no longer reopens a finished entry in the list, the phone's own closed record beats a running clock in the saved copy, and breaks tapped with no signal survive a restart | v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+const APP_V = 208;   // v208 (30 Dec) - Photos / videos button on the clock screen while clocked in (several at once, works with no signal, sent after the punches) | v207 (24 Dec) - THE STUCK CLOCK (Elijah, 18-21 Dec): a shift closed on the phone with no signal stays closed when its punches are sent in the background (sw.js), a waiting clock-in that lands no longer reopens a finished entry in the list, the phone's own closed record beats a running clock in the saved copy, and breaks tapped with no signal survive a restart | v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
 // const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
@@ -1485,7 +1485,7 @@ async function apiRaw_(action, payload, timeoutMs){
   // safe: apiMutate write-aheads to IndexedDB before the network attempt, so an aborted
   // request is replayed by flushQueue rather than lost.
   const ctl = new AbortController();
-  const killer = setTimeout(()=>ctl.abort(), timeoutMs || API_TIMEOUT);
+  const killer = setTimeout(()=>ctl.abort(), timeoutMs || (action==='uploadMedia' ? 300000 : API_TIMEOUT));   // v208 - a video takes longer than 30 s
   const body = JSON.stringify({ sessionToken:S.session.token, action, payload: payload||{}, appV: APP_V });   // v192 - which copy of the app is asking
   let res;
   try {
@@ -1604,7 +1604,7 @@ async function queueCount_(){
  * bar on every tab: blue while things wait, red when something has waited a day or the office
  * refused it, grey "No signal" when there is nothing waiting, a green "All sent" for a moment when
  * the last one goes. Tap it for the list and Send now. */
-const ACT_NAME_={bidSave:'bid', requestRenotify:'customer email', followUp:'follow-up log', estimateMark:'price answer', requestDismiss:'close-out', deleteEntry:'entry delete', clockIn:'clock-in', clockOut:'clock-out', switchJobSite:'job switch', startBreak:'break start',
+const ACT_NAME_={uploadMedia:'job photo or video', bidSave:'bid', requestRenotify:'customer email', followUp:'follow-up log', estimateMark:'price answer', requestDismiss:'close-out', deleteEntry:'entry delete', clockIn:'clock-in', clockOut:'clock-out', switchJobSite:'job switch', startBreak:'break start',
   endBreak:'break end', fixForgotClockout:'forgotten clock-out fix', editEntry:'entry change',
   addManualEntry:'time added by hand', takeMaterial:'parts taken', logMaterials:'parts used',
   approveEntry:'hours approved', rejectEntry:'hours rejected', timeOffDecide:'time-off decision',
@@ -1781,6 +1781,101 @@ function landIn_(tmpId, ent){
   if (running) S.openEntry = brkHas_(S.openEntry) ? { ...ent, 'Breaks JSON': S.openEntry['Breaks JSON'] } : ent;
   if (i>=0) S.entries[i] = running ? S.openEntry : ent;
 }
+/* v208 - PHOTOS AND VIDEOS WHILE ON THE CLOCK (Paul, 30 Dec: "why cant i upload photos/videos of the job while
+   clocked in"). Each file is written to this phone first (as a file, not as text) and sent from there, so it
+   works with no signal and survives the app being closed. Photos travel in a line of their own, after the
+   punches: a big video never holds up a clock-out. */
+let mediaNow_ = [];    // what was picked since the app opened, for the thumbnails
+let mediaRun_ = null;  // the one sender at a time
+function smSame_(a, b){ return !!a && !!b && (a===b || tempIdMap[a]===b || tempIdMap[b]===a); }
+function openShiftMedia(){
+  const e=S.openEntry; if(!e) return;
+  const job = e['Customer/Job Site']||e.Company||'Unassigned';
+  S._smShift = { id:e.EntryID, job };
+  sheet(`<h2>Photos / videos</h2>
+    <p class="small muted" style="margin-top:-4px">${esc(job)}</p>
+    <div class="row">
+      <button class="secondary grow" style="padding:14px 6px" onclick="document.getElementById('smPhoto').click()">📸 Photo</button>
+      <button class="secondary grow" style="padding:14px 6px" onclick="document.getElementById('smVideo').click()">🎥 Video</button>
+      <button class="secondary grow" style="padding:14px 6px" onclick="document.getElementById('smAlbum').click()">🖼️ Album</button>
+    </div>
+    <input id="smPhoto" type="file" accept="image/*" capture="environment" class="hidden" onchange="smAdd(this)">
+    <input id="smVideo" type="file" accept="video/*" capture="environment" class="hidden" onchange="smAdd(this)">
+    <input id="smAlbum" type="file" accept="image/*,video/*" multiple class="hidden" onchange="smAdd(this)">
+    <div id="smList" class="row" style="flex-wrap:wrap;align-items:flex-start;margin-top:10px"></div>
+    <div id="smNote" class="small muted" style="margin-top:8px"></div>
+    <div class="row" style="margin-top:14px"><button class="grow" onclick="closeSheet()">Done</button></div>`);
+  smPaint();
+}
+function smPaint(){
+  const box=document.getElementById('smList'), note=document.getElementById('smNote'), sh=S._smShift;
+  if(!box || !sh) return;
+  const mine=mediaNow_.filter(m=>smSame_(m.shift, sh.id));
+  box.innerHTML = mine.map(m=>`<div class="center" style="width:96px">
+    ${m.isImg?`<img src="${m.url}" style="width:96px;height:96px;object-fit:cover;border-radius:12px">`
+      :`<div style="width:96px;height:96px;border-radius:12px;background:var(--panel2);display:flex;align-items:center;justify-content:center;font-size:2rem">🎬</div>`}
+    <div class="small muted">${m.status==='saved'?'✓ saved':m.status==='sending'?'sending…':m.status==='refused'?'⚠ not taken':'waiting'}</div>
+  </div>`).join('');
+  const e=S.openEntry, have=(e && smSame_(e.EntryID, sh.id)) ? String(e.Media||'').split(' | ').filter(Boolean).length : 0;
+  const waiting=mine.filter(m=>m.status==='waiting').length;
+  note.textContent = waiting ? (S.online ? 'Saved on this phone. It sends by itself.' : 'No signal. Saved on this phone. It sends when you have signal and the app is open.')
+    : have ? (have+' already on this shift.') : (mine.length ? '' : 'Pick one or several. They save to this job.');
+}
+function smStatus_(qid, status){ const m=mediaNow_.find(x=>x.qid===qid); if(m){ m.status=status; smPaint(); } }
+async function smAdd(input){
+  const sh=S._smShift; if(!sh) return;
+  const files=Array.from(input.files||[]);
+  for (const f of files){
+    if (f.size > MAX_MEDIA_MB*1048576){ toast(`${f.name} is too large (max ${MAX_MEDIA_MB} MB)`, 6000); continue; }
+    const qid='q_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);
+    try{
+      const blob=new Blob([await f.arrayBuffer()], {type:f.type});   // read now: the picked file may not be readable later
+      await DB.enqueue({ qid, action:'uploadMedia', ts:Date.now(), blob,
+        payload:{ entryId: tempIdMap[sh.id]||sh.id, jobSite: sh.job, filename:f.name, mimeType:f.type } });
+      mediaNow_.push({ qid, shift:sh.id, isImg:/^image\//.test(f.type), url:URL.createObjectURL(blob), status:'waiting' });
+    }catch(e){ toast(`${f.name} could not be saved on this phone`, 6000); continue; }
+    smPaint();
+  }
+  input.value='';
+  queueCount_(); flushMedia_();
+}
+function flushMedia_(){
+  if (!mediaRun_) mediaRun_ = sendMedia_().catch(e=>{ console.warn('media send', e); return 0; }).finally(()=>{ mediaRun_=null; });
+  return mediaRun_;
+}
+async function sendMedia_(){
+  let sent=0; const looked=new Set();
+  while (S.online && S.session){
+    const all=await DB.all();
+    const it=all.filter(x=>x.action==='uploadMedia' && !looked.has(x.qid)).sort((a,b)=>a.ts-b.ts)[0];
+    if (!it) break;
+    looked.add(it.qid);
+    const p={ ...it.payload };
+    try { tempIdMap = Object.assign({}, (await DB.getCache('tempIdMap'))||{}, tempIdMap); } catch(e){}  // the background sender may have learned the id
+    if (p.entryId && tempIdMap[p.entryId]) p.entryId = tempIdMap[p.entryId];
+    if (String(p.entryId||'').indexOf('tmp_')===0){
+      if (all.some(x=>x.tempId===p.entryId && /^(clockIn|switchJobSite)$/.test(x.action))) continue;   // its clock-in goes first
+      const real = await resolveTmp_(p.entryId);
+      if (real){ rememberId_(p.entryId, real); p.entryId = real; }
+      else if ((it.lost||0) < 3){ await requeue_(it, { lost:(it.lost||0)+1 }); continue; }
+      else delete p.entryId;   // never lose the picture: it still goes in the job's folder
+    }
+    try {
+      if (!p.dataBase64 && it.blob) p.dataBase64 = await fileToB64(it.blob);
+      smStatus_(it.qid,'sending');
+      await api('uploadMedia', p, { bg:true });
+      await DB.del(it.qid); sent++; smStatus_(it.qid,'saved');
+    } catch(e){
+      if (retryable_(e)){ smStatus_(it.qid,'waiting'); await requeue_(it, { lastError:e.message, lastTry:Date.now(), tries:(it.tries||0)+1 }); break; }
+      await syncLogAdd_({ ts: Date.now(), what: describePunch_(it), why: e.message });
+      await DB.del(it.qid); smStatus_(it.qid,'refused');
+    }
+    queueCount_();
+  }
+  queueCount_();
+  if (sent) refresh(true).then(smPaint);
+  return sent;
+}
 let syncing = false;
 /* A tmp_ id is 'tmp_' + Date.now() taken at the tap, and the clock-in's `at` is stamped the
    same millisecond — so the real entry can be found again by its ClockIn time even after the
@@ -1814,7 +1909,7 @@ async function flushQueue(){
   syncing = true;
   let processed = 0; // only pay for a full refresh when something actually synced
   try {
-    const items = (await DB.all()).sort((a,b)=>a.ts-b.ts);
+    const items = (await DB.all()).filter(x=>x.action!=='uploadMedia').sort((a,b)=>a.ts-b.ts);   // v208 - photos have their own line
     const idMap = {}; // tempId -> real EntryID
     const waitingN = items.filter(x=>PUNCH.test(x.action) && !inflightQids.has(x.qid)).length;
     const oldest = items.reduce((m,x)=>PUNCH.test(x.action)?Math.min(m,x.ts):m, Date.now());
@@ -1957,6 +2052,7 @@ async function flushQueue(){
     try { const still=(await DB.all()).filter(it=>PUNCH.test(it.action)).length;
       toast(still ? `${still} of ${n} punches are still on this phone — keep the app open on wifi, they send by themselves.` : `All ${n} punches are at the office ✓`, 7000); } catch(e){} }
   if (processed){ saveBootCache(); await refresh(true); }
+  flushMedia_();   // v208 - then the photos, not awaited: nothing waits on them
   return processed;
 }
 /* v43 — Background Sync: once registered, the browser fires the service worker's 'sync' event
@@ -2712,6 +2808,7 @@ function clockView(){
             : `<button class="btn-break grow actbtn" style="padding:16px 12px" onclick="doStartBreak()"><span class="bic">☕</span><span>Start Break</span></button>`}
           <button class="btn-switch grow actbtn" style="padding:16px 12px" onclick="openJobPicker(true)"><span class="bic">⏸️</span><span>Pause &amp; Switch</span></button>
         </div>
+        <button class="actbtn" style="width:100%;margin-top:8px;padding:14px 8px" onclick="openShiftMedia()"><span class="bic">📸</span><span>Photos / videos</span></button>
         <div class="row" style="margin-top:8px">
           <button class="actbtn grow" style="padding:12px 8px" onclick="openDocScan()"><span class="bic">📷</span><span>Scan receipt / estimate</span></button>
           <button class="actbtn grow" style="padding:12px 8px" onclick="openMatUse()"><span class="bic">🔩</span><span>Materials used</span></button>
@@ -11393,7 +11490,7 @@ async function openSyncStatus(){
 async function sendNow_(){
   if(!S.online) return toast('No signal - it will send by itself when you are back online.', 5000);
   toast('Sending…');
-  const n=await flushQueue(); flushReceipts(); flushScans();
+  const n=(await flushQueue()) + (await flushMedia_()); flushReceipts(); flushScans();
   await sendCount_();
   if(!n && (S.waitN||0)) toast('Still could not reach the office - it will keep trying.', 5000);
 }
