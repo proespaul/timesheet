@@ -553,7 +553,7 @@ const MAX_MEDIA_MB = 35; // base64 +33% must stay under Apps Script's ~50 MB POS
 /* v192 - THE APP'S OWN VERSION (audit 3: nothing on a phone said which version it ran, and a phone that had not reloaded
    ran the morning's app all day). Sent with every call (the office turns an older copy away from invoices on the spot,
    with how to update), shown under More, and checked against the office's minApp at start-up. Same number as sw.js. */
-const APP_V = 208;   // v208 (30 Dec) - Photos / videos button on the clock screen while clocked in (several at once, works with no signal, sent after the punches) | v207 (24 Dec) - THE STUCK CLOCK (Elijah, 18-21 Dec): a shift closed on the phone with no signal stays closed when its punches are sent in the background (sw.js), a waiting clock-in that lands no longer reopens a finished entry in the list, the phone's own closed record beats a running clock in the saved copy, and breaks tapped with no signal survive a restart | v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
+const APP_V = 209;   // v209 (30 Dec) - AUDIT OF v208: a photo or video leaves the phone only when the office has it (an office error no longer deletes it), a failed file waits longer before each new try, a file sent twice is saved once (office v177), waiting files show again after the app is reopened, a full phone is said, and the clock-out review and Add photo/video use the same line | v208 (30 Dec) - Photos / videos button on the clock screen while clocked in (several at once, works with no signal, sent after the punches) | v207 (24 Dec) - THE STUCK CLOCK (Elijah, 18-21 Dec): a shift closed on the phone with no signal stays closed when its punches are sent in the background (sw.js), a waiting clock-in that lands no longer reopens a finished entry in the list, the phone's own closed record beats a running clock in the saved copy, and breaks tapped with no signal survive a restart | v206 (9 Dec) - the customer's name itself is the link (no "details" label) | v205 (9 Dec) - tap the customer's name on a job: their details, Call / Text / Email / Maps / Directions, and Correct details | v204 (8 Dec) - when Claude is started instead, the message says whether the list itself was saved | v203 (8 Dec) - the parts list is saved by a request of its own beside the build (office v174), so the build does not wait for it | v202 (8 Dec) - the Build buttons are answered in the same tap: the office builds the initial and the final draft itself, in seconds (office script v172)
 // const APP_V_201 = 201;   // v201 (7 Dec) - audit 7's fixes: ready to send?, the customer picked at the tap, a hand-finished draft is said
                      // v200 (7 Dec) - a block says who it's with
 
@@ -1485,7 +1485,7 @@ async function apiRaw_(action, payload, timeoutMs){
   // safe: apiMutate write-aheads to IndexedDB before the network attempt, so an aborted
   // request is replayed by flushQueue rather than lost.
   const ctl = new AbortController();
-  const killer = setTimeout(()=>ctl.abort(), timeoutMs || (action==='uploadMedia' ? 300000 : API_TIMEOUT));   // v208 - a video takes longer than 30 s
+  const killer = setTimeout(()=>ctl.abort(), timeoutMs || API_TIMEOUT);
   const body = JSON.stringify({ sessionToken:S.session.token, action, payload: payload||{}, appV: APP_V });   // v192 - which copy of the app is asking
   let res;
   try {
@@ -1729,6 +1729,7 @@ async function apiMutate(action, payload, optimistic){
     queueCount_();
     // v107 - a punch tapped while this one was travelling is waiting behind it: send it now.
     if (tracked && PUNCH.test(action) && S.online) setTimeout(punchKick_, 60);
+    if (tracked && /^(clockIn|switchJobSite)$/.test(action) && S.online) setTimeout(flushMedia_, 400);   // v209 - photos taken while it travelled
   }
 }
 
@@ -1784,10 +1785,93 @@ function landIn_(tmpId, ent){
 /* v208 - PHOTOS AND VIDEOS WHILE ON THE CLOCK (Paul, 30 Dec: "why cant i upload photos/videos of the job while
    clocked in"). Each file is written to this phone first (as a file, not as text) and sent from there, so it
    works with no signal and survives the app being closed. Photos travel in a line of their own, after the
-   punches: a big video never holds up a clock-out. */
-let mediaNow_ = [];    // what was picked since the app opened, for the thumbnails
-let mediaRun_ = null;  // the one sender at a time
+   punches: a big video never holds up a clock-out.
+   v209 - THE AUDIT OF IT (30 Dec). One way in and one way out for every job photo or video, whichever screen it
+   was added on (the Clock screen, the clock-out review, Add photo/video on an entry):
+     - mediaAdd_ keeps the file on the phone with a small picture of it, and checks that it really was kept;
+     - sendMedia_ sends it: never ahead of a punch that could go, with time to match its size, and after a
+       failure it waits longer before each new try instead of sending the same file again every minute;
+     - a file leaves the phone only when the office says it has it. An office "no" used to delete it on the
+       spot, so one passing Drive error lost the photo. Now it is kept and tried again, said in red after the
+       third no, and can be removed by hand under Waiting to send;
+     - every file carries an id (upId): a file sent twice because the first answer was lost is saved once
+       (office v177). */
+const MEDIA_WAITS_=[1,2,5,15,30,60];   // minutes before a file that failed is tried again: 1 after the first failure, 60 from the sixth on
+let mediaNow_ = [];      // files this phone holds or has sent since the app opened: { qid, ts, shift, isImg, thumb, status, why }
+let mediaRun_ = null;    // the one sender at a time
+let mediaBusy_ = 0;      // files being written to the phone or on their way to the office right now (the app does not reload itself meanwhile)
+let mediaForceAt_ = 0;   // "try every waiting file once now" was asked at this moment (Send now, the app opened, signal back)
+let mediaWokeAt_ = 0;
+let mediaAgain_ = false;  // somebody asked for a send while one was running: go round once more when it ends
 function smSame_(a, b){ return !!a && !!b && (a===b || tempIdMap[a]===b || tempIdMap[b]===a); }
+function mediaIsImg_(type, name){ return /^image\//.test(type||'') || (!type && /\.(jpe?g|png|heic|heif|webp|gif)$/i.test(name||'')); }
+function mediaWait_(n){ return MEDIA_WAITS_[Math.min(Math.max(n,1), MEDIA_WAITS_.length)-1]*60000; }
+function mediaTimeout_(bytes){ return Math.min(15*60000, Math.max(2*60000, Math.round((bytes||0)/1048576*25000))); }   // 25 s for each MB: 2 minutes at least, 15 at most
+/* a small picture of a photo, kept with it: the lists show this, never the full file (twenty full photos held open are 100 MB) */
+async function mediaThumb_(blob){
+  const make=async(opt)=>{
+    const bmp=opt ? await createImageBitmap(blob, opt) : await createImageBitmap(blob);
+    const k=Math.min(1, 240/Math.max(bmp.width, bmp.height, 1));
+    const c=document.createElement('canvas'); c.width=Math.max(1, Math.round(bmp.width*k)); c.height=Math.max(1, Math.round(bmp.height*k));
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    try{ bmp.close(); }catch(e){}
+    return c.toDataURL('image/jpeg', 0.72);
+  };
+  try{
+    if (typeof createImageBitmap!=='function') return '';
+    const made=make({ resizeWidth:240, resizeQuality:'low' }).catch(()=>make()).catch(()=>'');
+    const out=await Promise.race([made, new Promise(res=>setTimeout(()=>res(''), 5000))]);
+    return /^data:image\//.test(out||'') ? out : '';
+  }catch(e){ return ''; }
+}
+/* ONE WAY IN. Keeps the file on this phone; gives back its id, or '' when it could not be kept (the person is told why). */
+async function mediaAdd_(f, to){
+  if (!f || !f.size) return '';   // nothing picked (a camera closed without a shot can hand back an empty file)
+  const name=f.name||'That file';
+  if (f.size > MAX_MEDIA_MB*1048576){ toast(`${name} is too large (max ${MAX_MEDIA_MB} MB). Record a shorter clip.`, 7000); return ''; }
+  const ts=Date.now(), qid='q_'+ts+'_'+Math.random().toString(36).slice(2,7);
+  mediaBusy_++;
+  try{
+    let blob;
+    try{ blob=new Blob([await f.arrayBuffer()], {type:f.type||''}); }   // read now: a picked file may not be readable later
+    catch(e){ toast(`${name} could not be read. Pick it again.`, 7000); return ''; }
+    const isImg=mediaIsImg_(f.type, f.name), thumb=isImg ? await mediaThumb_(blob) : '';
+    const payload={ entryId: to.entryId ? (tempIdMap[to.entryId]||to.entryId) : '', jobSite: to.jobSite||'Unassigned',
+      filename: f.name||'', mimeType: f.type||'', upId: qid.replace(/[^A-Za-z0-9]/g,'') };
+    if (to.employeeEmail) payload.employeeEmail=to.employeeEmail;
+    try{
+      await DB.enqueue({ qid, action:'uploadMedia', ts, blob, thumb, by:(S.me&&S.me.email)||'', payload });
+      const kept=await DB.get(qid);   // a phone out of space can say yes to the write and still not keep it
+      if (!kept || !kept.blob || kept.blob.size!==blob.size) throw new Error('not kept');
+    }catch(e){
+      try{ await DB.del(qid); }catch(_){}
+      toast(`${name} could not be saved on this phone. Is its storage full?`, 9000); return '';
+    }
+    if (!mediaNow_.some(m=>m.qid===qid)) mediaNow_.push({ qid, ts, shift: to.entryId||'', isImg, thumb, status:'waiting', why:'' });
+    queueCount_();
+    return qid;
+  } finally { mediaBusy_--; }
+}
+/* the files still waiting from before the app was last closed, back on the lists */
+async function mediaLoad_(){
+  let items=[]; try{ items=(await DB.all()).filter(x=>x.action==='uploadMedia'); }catch(e){ return; }
+  for (const it of items){
+    if (mediaNow_.some(m=>m.qid===it.qid)) continue;
+    const p=it.payload||{};
+    mediaNow_.push({ qid:it.qid, ts:it.ts||0, shift:p.entryId||'', isImg:mediaIsImg_(p.mimeType, p.filename), thumb:it.thumb||'',
+      status: it.refused?'refused':'waiting', why: it.refused?(it.lastError||''):'' });
+  }
+}
+function mediaOf_(shiftId){ return mediaNow_.filter(m=>smSame_(m.shift, shiftId)).sort((a,b)=>a.ts-b.ts); }
+function mediaTile_(m){
+  const box='width:96px;height:96px;border-radius:12px', bad=m.status==='refused';
+  const pic=m.thumb ? `<img src="${m.thumb}" alt="" style="${box};object-fit:cover;display:block">`
+    : `<div style="${box};background:var(--panel2);display:flex;align-items:center;justify-content:center;font-size:2rem">${m.isImg?'🖼️':'🎬'}</div>`;
+  return `<div class="center" style="width:96px">${pic}<div class="small${bad?'':' muted'}"${bad?' style="color:var(--bad)"':''}>${m.status==='saved'?'✓ saved':m.status==='sending'?'sending…':bad?'⚠ not taken':'waiting'}</div></div>`;
+}
+function mediaSay_(qid, status, why){ const m=mediaNow_.find(x=>x.qid===qid); if(m){ m.status=status; m.why=why||''; } mediaPaint_(); }
+function mediaPaint_(){ try{ smPaint(); coUpdateMedia(); upPaint_(); }catch(e){} }
+function mediaWhere_(){ return S.online ? 'Saved on this phone. It sends by itself.' : 'No signal. Saved on this phone. It sends when you have signal and the app is open.'; }
 function openShiftMedia(){
   const e=S.openEntry; if(!e) return;
   const job = e['Customer/Job Site']||e.Company||'Unassigned';
@@ -1799,82 +1883,125 @@ function openShiftMedia(){
       <button class="secondary grow" style="padding:14px 6px" onclick="document.getElementById('smVideo').click()">🎥 Video</button>
       <button class="secondary grow" style="padding:14px 6px" onclick="document.getElementById('smAlbum').click()">🖼️ Album</button>
     </div>
+    <p class="small muted" style="margin:8px 0 0">Keep a video under about 15 seconds (${MAX_MEDIA_MB} MB at most).</p>
     <input id="smPhoto" type="file" accept="image/*" capture="environment" class="hidden" onchange="smAdd(this)">
     <input id="smVideo" type="file" accept="video/*" capture="environment" class="hidden" onchange="smAdd(this)">
     <input id="smAlbum" type="file" accept="image/*,video/*" multiple class="hidden" onchange="smAdd(this)">
-    <div id="smList" class="row" style="flex-wrap:wrap;align-items:flex-start;margin-top:10px"></div>
+    <div id="smList" class="row" style="flex-wrap:wrap;align-items:flex-start;margin-top:10px;max-height:38vh;overflow-y:auto"></div>
     <div id="smNote" class="small muted" style="margin-top:8px"></div>
     <div class="row" style="margin-top:14px"><button class="grow" onclick="closeSheet()">Done</button></div>`);
   smPaint();
+  mediaLoad_().then(smPaint);
 }
 function smPaint(){
   const box=document.getElementById('smList'), note=document.getElementById('smNote'), sh=S._smShift;
-  if(!box || !sh) return;
-  const mine=mediaNow_.filter(m=>smSame_(m.shift, sh.id));
-  box.innerHTML = mine.map(m=>`<div class="center" style="width:96px">
-    ${m.isImg?`<img src="${m.url}" style="width:96px;height:96px;object-fit:cover;border-radius:12px">`
-      :`<div style="width:96px;height:96px;border-radius:12px;background:var(--panel2);display:flex;align-items:center;justify-content:center;font-size:2rem">🎬</div>`}
-    <div class="small muted">${m.status==='saved'?'✓ saved':m.status==='sending'?'sending…':m.status==='refused'?'⚠ not taken':'waiting'}</div>
-  </div>`).join('');
+  if(!box || !note || !sh) return;
+  const mine=mediaOf_(sh.id);
+  box.innerHTML = mine.slice().reverse().map(mediaTile_).join('');   // the newest first: its state is what was just asked for
   const e=S.openEntry, have=(e && smSame_(e.EntryID, sh.id)) ? String(e.Media||'').split(' | ').filter(Boolean).length : 0;
-  const waiting=mine.filter(m=>m.status==='waiting').length;
-  note.textContent = waiting ? (S.online ? 'Saved on this phone. It sends by itself.' : 'No signal. Saved on this phone. It sends when you have signal and the app is open.')
+  const going=mine.filter(m=>m.status==='waiting'||m.status==='sending').length, bad=mine.filter(m=>m.status==='refused');
+  note.textContent = bad.length ? `The office did not take ${bad.length>1?bad.length+' of these':'one of these'}: ${bad[0].why||'no reason given'}. ${bad.length>1?'They stay':'It stays'} on this phone and ${bad.length>1?'are':'is'} tried again.`
+    : going ? mediaWhere_()
     : have ? (have+' already on this shift.') : (mine.length ? '' : 'Pick one or several. They save to this job.');
 }
-function smStatus_(qid, status){ const m=mediaNow_.find(x=>x.qid===qid); if(m){ m.status=status; smPaint(); } }
 async function smAdd(input){
   const sh=S._smShift; if(!sh) return;
   const files=Array.from(input.files||[]);
-  for (const f of files){
-    if (f.size > MAX_MEDIA_MB*1048576){ toast(`${f.name} is too large (max ${MAX_MEDIA_MB} MB)`, 6000); continue; }
-    const qid='q_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);
-    try{
-      const blob=new Blob([await f.arrayBuffer()], {type:f.type});   // read now: the picked file may not be readable later
-      await DB.enqueue({ qid, action:'uploadMedia', ts:Date.now(), blob,
-        payload:{ entryId: tempIdMap[sh.id]||sh.id, jobSite: sh.job, filename:f.name, mimeType:f.type } });
-      mediaNow_.push({ qid, shift:sh.id, isImg:/^image\//.test(f.type), url:URL.createObjectURL(blob), status:'waiting' });
-    }catch(e){ toast(`${f.name} could not be saved on this phone`, 6000); continue; }
-    smPaint();
-  }
+  for (const f of files){ if (await mediaAdd_(f, { entryId:sh.id, jobSite:sh.job })){ smPaint(); flushMedia_(); } }
   input.value='';
-  queueCount_(); flushMedia_();
 }
-function flushMedia_(){
-  if (!mediaRun_) mediaRun_ = sendMedia_().catch(e=>{ console.warn('media send', e); return 0; }).finally(()=>{ mediaRun_=null; });
+/* PUNCHES FIRST. True while a punch that could go now is still on this phone: no photo or video starts ahead of it.
+   A punch waiting on a person (held, or its clock-in is) does not count, nor one the office has not taken in 20 tries. */
+function mediaHeld_(all){
+  const stuck=new Set(all.filter(x=>x.tempId && (x.held||x.conflict) && /^(clockIn|switchJobSite)$/.test(x.action)).map(x=>x.tempId));
+  return all.some(x=>PUNCH.test(x.action) && !x.held && !x.conflict && (x.tries||0)<20 && !inflightQids.has(x.qid) && !(x.payload && stuck.has(x.payload.entryId)));
+}
+function flushMedia_(force){
+  if (force) mediaForceAt_=Date.now();
+  if (mediaRun_){ mediaAgain_=true; return mediaRun_; }
+  mediaRun_ = sendMedia_().catch(e=>{ console.warn('media send', e); return 0; })
+    .finally(()=>{ mediaRun_=null; if (mediaAgain_){ mediaAgain_=false; setTimeout(flushMedia_, 60); } });   // a file whose clock-in landed mid-run is not left for the one-minute pass
   return mediaRun_;
 }
+/* the app was opened, came back to the screen, or has signal again: every waiting file gets one try now (at most every two minutes) */
+function mediaWake_(){ const due=Date.now()-mediaWokeAt_ > 120000; if (due) mediaWokeAt_=Date.now(); return flushMedia_(due); }
+/* THE ONE WAY OUT */
 async function sendMedia_(){
-  let sent=0; const looked=new Set();
-  while (S.online && S.session){
+  let sent=0; const looked=new Set(), tmp=v=>typeof v==='string' && v.indexOf('tmp_')===0;
+  for (;;){
+    if (!S.online || !S.session) break;
     const all=await DB.all();
-    const it=all.filter(x=>x.action==='uploadMedia' && !looked.has(x.qid)).sort((a,b)=>a.ts-b.ts)[0];
+    const mine=all.filter(x=>x.action==='uploadMedia' && !looked.has(x.qid)).sort((a,b)=>a.ts-b.ts);
+    if (!mine.length || mediaHeld_(all)) break;
+    const now=Date.now(), forced=!!mediaForceAt_ && now-mediaForceAt_ < 600000, me=String((S.me&&S.me.email)||'').toLowerCase();
+    const it=mine.find(x=>(!(x.nextTry>now) || (forced && (x.lastTry||0) < mediaForceAt_)) && !(x.by && me && String(x.by).toLowerCase()!==me));
     if (!it) break;
     looked.add(it.qid);
     const p={ ...it.payload };
-    try { tempIdMap = Object.assign({}, (await DB.getCache('tempIdMap'))||{}, tempIdMap); } catch(e){}  // the background sender may have learned the id
-    if (p.entryId && tempIdMap[p.entryId]) p.entryId = tempIdMap[p.entryId];
-    if (String(p.entryId||'').indexOf('tmp_')===0){
-      if (all.some(x=>x.tempId===p.entryId && /^(clockIn|switchJobSite)$/.test(x.action))) continue;   // its clock-in goes first
+    if (tmp(p.entryId) && !tempIdMap[p.entryId]){ try { tempIdMap = Object.assign({}, (await DB.getCache('tempIdMap'))||{}, tempIdMap); } catch(e){} }   // the background sender may have learned it
+    if (tmp(p.entryId) && tempIdMap[p.entryId]) p.entryId = tempIdMap[p.entryId];
+    if (tmp(p.entryId)){
+      if (all.some(x=>x.tempId===p.entryId)) continue;   // what made its entry (a clock-in, a job switch, time added by hand) has not gone yet
       const real = await resolveTmp_(p.entryId);
       if (real){ rememberId_(p.entryId, real); p.entryId = real; }
-      else if ((it.lost||0) < 3){ await requeue_(it, { lost:(it.lost||0)+1 }); continue; }
-      else delete p.entryId;   // never lose the picture: it still goes in the job's folder
+      else if ((it.lost||0) < 3){ await requeue_(it, { lost:(it.lost||0)+1, lastTry:Date.now(), nextTry:Date.now()+60000 }); continue; }
+      else delete p.entryId;   // the shift cannot be found: the file still goes into the job's folder rather than being lost
     }
-    try {
-      if (!p.dataBase64 && it.blob) p.dataBase64 = await fileToB64(it.blob);
-      smStatus_(it.qid,'sending');
-      await api('uploadMedia', p, { bg:true });
-      await DB.del(it.qid); sent++; smStatus_(it.qid,'saved');
-    } catch(e){
-      if (retryable_(e)){ smStatus_(it.qid,'waiting'); await requeue_(it, { lastError:e.message, lastTry:Date.now(), tries:(it.tries||0)+1 }); break; }
-      await syncLogAdd_({ ts: Date.now(), what: describePunch_(it), why: e.message });
-      await DB.del(it.qid); smStatus_(it.qid,'refused');
+    let b64=p.dataBase64||'', size=0;
+    try{
+      if (b64) size=Math.round(b64.length*0.75);
+      else if (it.blob){ size=it.blob.size; b64=await fileToB64(it.blob); }
+    }catch(e){ b64=''; }
+    if (!b64){
+      await syncLogAdd_({ ts: Date.now(), what: describePunch_(it), why: 'the file could not be read back from this phone. Take it again.' });
+      try{ await DB.del(it.qid); }catch(e){}
+      mediaSay_(it.qid,'refused','it could not be read back from this phone'); queueCount_(); continue;
     }
-    queueCount_();
+    p.dataBase64=b64; b64='';
+    if (!p.upId) p.upId=String(it.qid).replace(/[^A-Za-z0-9]/g,'');   // a file kept by an older copy of the app: its id is made from its place in the line
+    let err=null; const t0=Date.now();
+    mediaBusy_++; mediaSay_(it.qid,'sending');
+    try { await api('uploadMedia', p, { bg:true, timeout: mediaTimeout_(size) }); }
+    catch(e){ err=e||new Error('failed'); }
+    finally { mediaBusy_--; }
+    p.dataBase64='';
+    if (!err){
+      try{ await DB.del(it.qid); }catch(e){}   // if this fails the file goes again, and the office knows it by its id
+      sent++; mediaSay_(it.qid,'saved'); queueCount_(); continue;
+    }
+    const n=(it.tries||0)+1, msg=String(err.message||err);
+    if (retryable_(err)){
+      await requeue_(it, { lastError:msg, lastTry:Date.now(), tries:n, nextTry:Date.now()+mediaWait_(n) });
+      mediaSay_(it.qid,'waiting'); queueCount_();
+      if (Date.now()-t0 < 20000) break;   // it failed at once: there is no connection to speak of, and the rest would fail the same way
+      continue;                           // it ran a long time and then died: a smaller file behind it may still get through
+    }
+    if (/do not have permission|Admins only|Not allowed/i.test(msg)){   // a no that will not change: say so and let it go
+      await syncLogAdd_({ ts: Date.now(), what: describePunch_(it), why: msg });
+      try{ await DB.del(it.qid); }catch(e){}
+      mediaSay_(it.qid,'refused',msg); queueCount_(); continue;
+    }
+    // any other no from the office (a Drive error, a full Drive): the file STAYS on this phone and is tried again
+    const r=(it.refused||0)+1;
+    await requeue_(it, { lastError:msg, lastTry:Date.now(), tries:n, refused:r, nextTry:Date.now()+mediaWait_(r) });
+    if (r===3) await syncLogAdd_({ ts: Date.now(), what: describePunch_(it), why: msg+' (it is still on this phone: open Waiting to send to try it again or remove it)' });
+    mediaSay_(it.qid,'refused',msg); queueCount_();
+    if (r===1 && !document.getElementById('smNote') && !(S._upQid===it.qid && document.getElementById('uploadStatus')))
+      toast('The office did not take a photo or video: '+msg+'. It stays on this phone and is tried again.', 8000);
   }
   queueCount_();
-  if (sent) refresh(true).then(smPaint);
+  if (sent) refresh(true).then(mediaPaint_, ()=>{});
   return sent;
+}
+/* under Waiting to send: what a photo or video the office has said no to gets, and the way to take it off the phone by hand */
+function mediaRow_(it){
+  if (!it || it.action!=='uploadMedia' || !it.refused) return '';
+  return `<div class="small" style="color:var(--bad)">The office did not take it. It stays on this phone and is tried again.</div>
+    <button class="ghost" style="padding:6px 0 0" onclick="mediaDropAsk_('${esc(it.qid)}', this)">Remove it</button>`;
+}
+function mediaDropAsk_(qid, btn){
+  if (btn.dataset.sure!=='1'){ btn.dataset.sure='1'; btn.textContent='Tap again to remove it for good'; return; }
+  DB.del(qid).catch(()=>{}).then(()=>{ mediaNow_=mediaNow_.filter(m=>m.qid!==qid); mediaPaint_(); return queueCount_(); }).then(()=>openSyncStatus());
 }
 let syncing = false;
 /* A tmp_ id is 'tmp_' + Date.now() taken at the tap, and the clock-in's `at` is stamped the
@@ -2222,7 +2349,7 @@ async function boot(){
     // Unsynced punches from the last session (app closed mid-request) MUST land before we
     // trust a server snapshot — the snapshot still shows the pre-punch state (clocked in
     // again after you clocked out). flushQueue replays them, then refreshes on its own.
-    if ((await DB.all()).length){
+    if ((await DB.all()).some(x=>x.action!=='uploadMedia')){   // v209 - a photo waiting to send is no reason to hold back the first read
       await flushQueue();
       S.booted = true; render();
       // v24: flushQueue only refreshes when it actually LANDS something. A queued punch that
@@ -2243,7 +2370,7 @@ async function boot(){
         render();
       } else scheduleRefresh();
     }
-    loadCustomers(); loadMaterials(); loadOnboarding(); flushReceipts(); flushScans(); // warm caches + push any phone-only receipts/scans up
+    loadCustomers(); loadMaterials(); loadOnboarding(); flushReceipts(); flushScans(); mediaWake_(); // warm caches + push any phone-only receipts/scans/photos up
   } catch(e){
     if (cached) toast('Showing last synced data — will retry');
     else { toast(e.message); render(); }
@@ -9186,6 +9313,7 @@ function renderClockOutReview(){
   // A stray tap on the backdrop must not throw away a half-filled review.
   if (S._sheet) S._sheet.onclick = null;
   coUpdateWorked(); coUpdateMats(); coUpdateMedia(); coRvSlotsRender();
+  mediaLoad_().then(coUpdateMedia);   // v209 - the ones still waiting from before
 }
 
 /* ---- Return visit (v34) ------------------------------------------------------------------
@@ -9463,28 +9591,17 @@ function coAbsorbScan_(){
   c.pendingScanItems=null;
   if(n) toast(n+' item(s) off the receipt - set the quantity to what you actually used');
 }
-function coAddMedia(input){
-  if(!coState) return;
-  for (const f of Array.from(input.files||[])){
-    if (f.size > MAX_MEDIA_MB*1048576){ toast(`${f.name} is too large (max ${MAX_MEDIA_MB} MB)`); continue; }
-    const item={ name:f.name, isImg:/^image\//.test(f.type), objUrl:URL.createObjectURL(f), status:'uploading' };
-    coState.media.push(item);
-    const eid=coState.entryId, job=coState.jobSite||coState.company||'Unassigned';
-    fileToB64(f)
-      .then(b64=>apiMutate('uploadMedia',{entryId:eid, jobSite:job, filename:f.name, mimeType:f.type, dataBase64:b64}))
-      .then(r=>{ item.status=(r&&r.queued)?'queued':'done'; coUpdateMedia(); })
-      .catch(e=>{ item.status='failed'; coUpdateMedia(); toast('Upload failed: '+e.message); });
+async function coAddMedia(input){   // v209 - kept and sent by the one photo line (mediaAdd_ / sendMedia_)
+  const c=coState; if(!c) return;
+  const files=Array.from(input.files||[]);
+  for (const f of files){
+    if (await mediaAdd_(f, { entryId:c.entryId, jobSite:c.jobSite||c.company||'Unassigned' })){ coUpdateMedia(); flushMedia_(); }
   }
   input.value='';
-  coUpdateMedia();
 }
-function coUpdateMedia(){
+function coUpdateMedia(){   // every photo and video of this shift: added here or from the Clock screen
   const box=document.getElementById('coMedia'); const c=coState; if(!box||!c) return;
-  box.innerHTML = c.media.map(m=>`<div class="center" style="width:96px">
-    ${m.isImg?`<img src="${m.objUrl}" style="width:96px;height:96px;object-fit:cover;border-radius:12px">`
-      :`<div style="width:96px;height:96px;border-radius:12px;background:var(--panel2);display:flex;align-items:center;justify-content:center;font-size:2rem">🎬</div>`}
-    <div class="small muted">${m.status==='uploading'?'uploading…':m.status==='done'?'✓ saved':m.status==='queued'?'queued':'⚠ failed'}</div>
-  </div>`).join('');
+  box.innerHTML = mediaOf_(c.entryId).map(mediaTile_).join('');
 }
 
 async function submitClockOut(){
@@ -10156,6 +10273,7 @@ function openUpload(k){
   const ref=dereg(k); if(!ref) return; const e=ref.e;
   const jobSite = e['Customer/Job Site']||e.Company||'Unassigned';
   const uk = reg({ entryId:e.EntryID, employeeEmail:ref.employeeEmail, jobSite });
+  S._upQid='';
   sheet(`<h2>Add photo / video</h2>
     <p class="small muted">Saved to the “${esc(jobSite)}” folder in Drive.</p>
     <label>Take or choose a file</label>
@@ -10168,6 +10286,7 @@ function openUpload(k){
 }
 let stagedFile=null;
 function stageUpload(input){
+  S._upQid='';
   stagedFile=input.files[0]; const st=document.getElementById('uploadStatus'); const b=document.getElementById('upBtn');
   if(!stagedFile){ b.disabled=true; return; }
   const mb=(stagedFile.size/1048576).toFixed(1);
@@ -10180,16 +10299,25 @@ function stageUpload(input){
   st.textContent=`${stagedFile.name} · ${mb} MB`; b.disabled=false;
   if(stagedFile.size>25*1048576) st.innerHTML+=' <span style="color:var(--bad)">(large — may be slow)</span>';
 }
-async function doUpload(uk){
+async function doUpload(uk){   // v209 - kept and sent by the one photo line (mediaAdd_ / sendMedia_)
   const ref=dereg(uk); if(!ref) return; const {entryId, employeeEmail, jobSite}=ref;
-  if(!stagedFile || stagedFile.size>MAX_MEDIA_MB*1048576) return;
-  const st=document.getElementById('uploadStatus'); st.innerHTML='<span class="spin"></span> uploading…';
-  try{
-    const dataBase64 = await fileToB64(stagedFile);
-    const r = await apiMutate('uploadMedia', { entryId, employeeEmail, jobSite, filename:stagedFile.name, mimeType:stagedFile.type, dataBase64 });
-    st.textContent = r.queued ? 'Queued — will upload when online.' : 'Uploaded ✓';
-    stagedFile=null; await refresh(true);
-  }catch(e){ st.innerHTML='<span style="color:#f87171">'+esc(e.message)+'</span>'; }
+  const f=stagedFile; if(!f || f.size>MAX_MEDIA_MB*1048576) return;
+  stagedFile=null;
+  const st=document.getElementById('uploadStatus'), b=document.getElementById('upBtn');
+  if(b) b.disabled=true;
+  if(st) st.innerHTML='<span class="spin"></span> saving…';
+  const qid=await mediaAdd_(f, { entryId, employeeEmail, jobSite });
+  const inp=document.getElementById('mediaFile'); if(inp) inp.value='';
+  if(!qid){ const s2=document.getElementById('uploadStatus'); if(s2) s2.innerHTML='<span style="color:var(--bad)">It could not be saved on this phone.</span>'; return; }
+  S._upQid=qid; upPaint_(); flushMedia_();
+}
+function upPaint_(){
+  const st=document.getElementById('uploadStatus'), m=S._upQid && mediaNow_.find(x=>x.qid===S._upQid);
+  if(!st || !m) return;
+  st.innerHTML = m.status==='saved' ? 'Uploaded ✓'
+    : m.status==='refused' ? `<span style="color:var(--bad)">The office did not take it: ${esc(m.why||'no reason given')}</span>`
+    : m.status==='sending' ? '<span class="spin"></span> uploading…'
+    : esc(mediaWhere_());
 }
 function fileToB64(file){ return new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(String(r.result).split(',')[1]); r.onerror=rej; r.readAsDataURL(file); }); }
 
@@ -11477,7 +11605,7 @@ async function openSyncStatus(){
     ${(rc||sc)?`<div class="list-item"><b>${[rc?rc+' receipt photo'+(rc>1?'s':''):'', sc?sc+' invoice photo'+(sc>1?'s':'')+' being read':''].filter(Boolean).join(' · ')}</b><div class="small muted">sends with the rest</div></div>`:''}
     ${items.length?items.map(it=>`<div class="list-item"><b>${esc(describePunch_(it))}</b>
         <div class="small ${isStuck_(it)?'':'muted'}" ${isStuck_(it)?'style="color:var(--bad)"':''}>${isStuck_(it)?'⚠ ':''}waiting ${esc(fmtAge_(punchAge_(it)))}${isStuck_(it)?' — more than a day, the office does not have this':''}</div>
-        ${it.held?'<div class="small" style="color:#92400e">⏸ Held - the phone and the office disagree about this shift. Pick on its card.</div>':''}<div class="small muted">${it.conflict?'⚠ ':''}${esc(it.lastError||(it.lastTry?'':'not tried yet'))}${it.lastTry?' · last try '+fmtTime(new Date(it.lastTry).toISOString()):''}${it.stuckReported?' · admin emailed':''}</div></div>`).join('')
+        ${it.held?'<div class="small" style="color:#92400e">⏸ Held - the phone and the office disagree about this shift. Pick on its card.</div>':''}<div class="small muted">${it.conflict?'⚠ ':''}${esc(it.lastError||(it.lastTry?'':'not tried yet'))}${it.lastTry?' · last try '+fmtTime(new Date(it.lastTry).toISOString()):''}${it.stuckReported?' · admin emailed':''}</div>${mediaRow_(it)}</div>`).join('')
       :((rc||sc)?'':'<p class="muted">Nothing waiting - everything is at the office.</p>')}
     ${refused.length?`<h3 style="margin-top:14px;color:var(--bad)">Not taken by the office</h3>`+refused.map(r=>`<div class="list-item"><b>${esc(r.what)}</b><div class="small" style="color:var(--bad)">${esc(r.why)}</div></div>`).join('')
       +`<p class="small muted">These did not go through. A punch can be entered as a manual entry (Entries tab) if the time is owed; anything else can simply be done again.</p>`:''}
@@ -11490,9 +11618,12 @@ async function openSyncStatus(){
 async function sendNow_(){
   if(!S.online) return toast('No signal - it will send by itself when you are back online.', 5000);
   toast('Sending…');
-  const n=(await flushQueue()) + (await flushMedia_()); flushReceipts(); flushScans();
+  let n=await flushQueue(); flushReceipts(); flushScans();
+  n += await flushMedia_(true);   // v209 - after the receipts have started, and every waiting file gets a try
   await sendCount_();
-  if(!n && (S.waitN||0)) toast('Still could not reach the office - it will keep trying.', 5000);
+  let no=false; try{ no=(await DB.all()).some(x=>x.refused); }catch(e){}
+  if(no) toast('The office answered but did not take everything. Tap the badge at the top to see why.', 7000);
+  else if(!n && (S.waitN||0)) toast('Still could not reach the office - it will keep trying.', 5000);
 }
 function scanBanner(){
   if(!S.scanWaiting && S.scanBusy)
@@ -15687,7 +15818,7 @@ function forgotNudge(){
       <button class="secondary" style="width:100%;margin-top:8px" onclick="closeSheet()">I'm still working</button>
     </div>`);
 }
-window.addEventListener('online', ()=>{ S.online=true; render(); toast('Back online — syncing…'); flushQueue(); flushReceipts(); flushScans(); if(!S.onboard) loadOnboarding();
+window.addEventListener('online', ()=>{ S.online=true; render(); toast('Back online — syncing…'); flushQueue(); flushReceipts(); flushScans(); mediaWake_(); if(!S.onboard) loadOnboarding();
   jfSentFlush_(); jfRecheck_(); });   // v195 - the office's copies, and the invoice on the screen checked (audit 5)
 window.addEventListener('offline', ()=>{ S.online=false; render(); sendCount_(); if(jf && jf.stage==='result') jfPaint_(); });
 /* v42 — a phone that was in a pocket does not fire 'online', and its 60-second timer was
@@ -15716,7 +15847,7 @@ function updReloadSoon_(){
   const tryIt=()=>{
     clearTimeout(S._updT); if(!S._updReady) return;
     const ae=document.activeElement, typing=!!ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
-    if(S._sheet || typing || mutsInFlight>0 || btnBusyN>0){ S._updT=setTimeout(tryIt, 5000); return; }
+    if(S._sheet || typing || mutsInFlight>0 || btnBusyN>0 || mediaBusy_>0){ S._updT=setTimeout(tryIt, 5000); return; }   // v209 - nor mid-upload
     let last=0; try{ last=Number(sessionStorage.getItem('updReloadAt'))||0; }catch(e){}
     if(Date.now()-last < 60000){ S._updT=setTimeout(tryIt, 60500-(Date.now()-last)); return; }   // never twice in a minute: once the minute is up
     try{ sessionStorage.setItem('updReloadAt', String(Date.now())); }catch(e){}
@@ -15740,6 +15871,7 @@ document.addEventListener('visibilitychange', ()=>{
   if (!S.booted || !S.session) return;
   S.online = navigator.onLine;
   flushQueue().then(n=>{ if (!n && Date.now()-(S._lastRefresh||0) > 60000 && !S._sheet) refresh(true); });
+  mediaWake_();   // v209
   if (S.tab==='today' && Date.now()-(S._todayAt||0) > 10*60000) loadToday();   // v97
 });
 /* v43 — the service worker talks back: 'punchesSent' after it delivered queued punches while
